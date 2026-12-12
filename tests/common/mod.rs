@@ -128,6 +128,8 @@ struct State {
     access: HashMap<String, String>,
     confirms: usize,
     forgets: usize,
+    /// Run once, while a request of this name is being answered.
+    meanwhile: Option<(String, Box<dyn FnOnce() + Send>)>,
 }
 
 pub struct Stub {
@@ -210,6 +212,17 @@ impl Stub {
     /// Every waiting sign-in lapses, as Cognito's do after about 3 minutes.
     pub fn expire_waiting(&self) {
         self.state.lock().unwrap().waiting.clear();
+    }
+
+    /// Run `change` while the next request logged as `entry` is being
+    /// answered: what another salve does meanwhile.
+    pub fn meanwhile(&self, entry: &str, change: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().meanwhile = Some((entry.into(), Box::new(change)));
+    }
+
+    /// Whether that request has not come.
+    pub fn waits_meanwhile(&self) -> bool {
+        self.state.lock().unwrap().meanwhile.is_some()
     }
 
     /// Every ID token lapses.
@@ -340,6 +353,14 @@ fn verifier(group: &Group) -> BigUint {
     group.g.modpow(&x, &group.n)
 }
 
+/// What a test has happen while `entry` is being answered ([`Stub::meanwhile`]).
+fn during(state: &Mutex<State>, entry: &str) {
+    let due = state.lock().unwrap().meanwhile.take_if(|(at, _)| at == entry);
+    if let Some((_, change)) = due {
+        change();
+    }
+}
+
 fn cognito(req: &Request, state: &Mutex<State>, scenario: &Scenario) -> (u16, String) {
     let action = req
         .headers
@@ -358,6 +379,7 @@ fn cognito(req: &Request, state: &Mutex<State>, scenario: &Scenario) -> (u16, St
         s.log.push(format!("cognito {action}:{flow}"));
         s.cognito_bodies.push(String::from_utf8_lossy(&req.body).into_owned());
     }
+    during(state, &format!("cognito {action}:{flow}"));
     let err = |name: &str| (400, fixture(name));
     let tokens = |with_refresh: bool, under: Option<String>| -> (u16, String) {
         let mut s = state.lock().unwrap();
@@ -641,6 +663,7 @@ fn graphql(req: &Request, host: &str, state: &Mutex<State>, scenario: &Scenario)
             s.leaks.push(format!("app {op}: the clinic token"));
         }
     }
+    during(state, &format!("{host} {op}"));
     if !authorized(req, state, scenario, &format!("{host} {op}")) {
         return (401, fixture("unauthorized.json"));
     }

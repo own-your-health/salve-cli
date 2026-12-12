@@ -94,11 +94,17 @@ medrec import --from salve --from-profile me --patient <id> --profile <records f
 salve api '{ me { patientid } }' --profile me
 ```
 
-Every command that reads Salve takes `--profile <NAME>` (or
-`SALVE_PROFILE`). There is no default profile, and a lone profile is never
-picked: without one, or with one not configured, the command is exit 2 and
-lists the configured profiles. `profiles`, `orgs`, `auth reset`, `info`,
-`self-update` and `completions` take no `--profile`.
+Every command that uses a sign-in takes `--profile <NAME>`. No variable,
+default or lone profile stands in for it: without it, or with a profile that
+is not configured, the command is exit 2 and lists the configured profiles,
+before the keychain is read or a request made. `profiles`, `orgs`, `auth
+reset`, `info`, `self-update` and `completions` refuse `--profile` (exit 2).
+
+`salve profiles rename <FROM> <TO>` keeps the profile signed in. A profile
+removed and added again starts signed out. `salve profiles leftovers` lists
+the sign-ins and browser profiles that no profile in the config has, and
+`--remove <STORAGE_NAME>` ends one at Salve and deletes it after asking, or
+with `--force`. Another `--config` of yours may still use a listed one.
 
 Every command takes `--json` and prints one schema-tagged document, except
 `records export --ndjson`, whose NDJSON stream is the output (`--json` with
@@ -112,14 +118,16 @@ it is exit 2).
 | `orgs list` | `org-list/v1`: the clinics the profiles signed in to, from local config |
 | `api` | `api-response/v1`: the query's `data` and `errors`, as Salve answers them |
 | `auth login` / `status` / `logout` / `reset` | `auth-login/v1` / `auth-status/v1` / `auth-logout/v1` / `auth-reset/v1` |
-| `profiles list` / `add` / `remove` | `profile-list/v1` / `profile-add/v1` / `profile-remove/v1` |
+| `profiles list` | `profile-list/v1` |
+| `profiles add` / `rename` / `remove` | `profile-change/v1` |
+| `profiles leftovers` / `--remove` | `profile-leftovers/v1` / `profile-leftover-removed/v1` |
 | `info` | `cli-info/v1`: profiles `health-records/v1` and `documents/v1`, capability `login-profiles` |
 
 Exit codes: 0 ok, 2 usage (including a GraphQL document with a mutation in
 it), 3 not signed in, a refused password or code, or a sign-in Salve no
 longer takes, 4 not found (a document id Salve does not list), 5 Salve's
 answer could not be read or it failed, 6 a destructive command (`auth
-reset`, `profiles remove`) without a terminal to ask on and without
+reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without
 `--force`.
 
 ## Signing in
@@ -161,10 +169,31 @@ sign-in already stored for the profile, `auth login` is exit 2 unless
 
 | What | Where | Removed by |
 | --- | --- | --- |
-| The sign-in: the ID, access and refresh tokens, when they lapse, the patient's id, name and birth date, the clinic's id and name, the sign-in time; one entry `<profile>/<clinic>/<label>` | salve's vault: one encrypted, owner-only (`0600`) file per entry under `~/.config/salve/vault/`, sealed with one key, the keychain item `vault-key` in service `piekstra.salve` | `salve auth logout --profile <NAME>`, which first has Salve forget the sign-in's device and revokes the sign-in; `salve auth reset` removes every entry and the key, and `salve profiles remove <NAME>` the profile's, both without telling Salve, so its sign-in and device stay there until the refresh token lapses |
-| A sign-in waiting on its code | the same vault, entry `pending/<profile>` | finishing it, or `auth logout` |
-| The Chrome profile `--browser` signs in through, one per profile | `~/Library/Application Support/piekstra.salve/browser-profile-<profile>`, owner-only (`0700`); under `$XDG_DATA_HOME` on Linux | `salve auth logout --profile <NAME>`, after the sign-in |
+| The sign-in: the ID, access and refresh tokens, when they lapse, the patient's id, name and birth date, the clinic's id and name, the sign-in time; one entry `<storage name>/<clinic>/<label>` | salve's vault: one encrypted, owner-only (`0600`) file per entry under `~/.config/salve/vault/`, sealed with one key, the keychain item `vault-key` in service `piekstra.salve` | `salve auth logout --profile <NAME>` or `salve profiles remove <NAME>`, which first has Salve forget the sign-in's device and revokes the sign-in; `salve auth reset` removes every entry and the key without telling Salve, so each sign-in and its device stay there until the refresh token lapses |
+| A sign-in waiting on its code | the same vault, entry `pending/<storage name>` | finishing it, `auth logout`, or `profiles remove` |
+| The Chrome profile `--browser` signs in through, one per profile | `~/Library/Application Support/piekstra.salve/browser-profile-<storage name>`, owner-only (`0700`); under `$XDG_DATA_HOME` on Linux | `salve auth logout --profile <NAME>`, after the sign-in; `salve profiles remove <NAME>`, before it |
 | The profile's clinic and label | salve's config file | `salve profiles remove <NAME>`, after its sign-in and browser profile |
+
+The vault is one per Mac or Linux account, whatever `--config` says: `salve
+auth reset` removes the sign-ins of every config. It is for a lost or damaged
+key, and asks first, or takes `--force`. `auth logout` and `profiles remove`
+work without the key, but then cannot end the sign-in at Salve, and say so.
+
+A profile's storage name is the name it was added with; a profile added by
+v0.2.0 or later has 16 random hex digits after it. A rename does not change
+it.
+
+## Upgrading from v0.1.x
+
+Nothing to do for sign-ins: the profiles you have keep their names, sign-ins
+and browser profiles. Scripts that set `SALVE_PROFILE` pass `--profile`
+instead.
+
+Going back to v0.1.2 works as long as no profile was added or renamed since
+the upgrade. After that v0.1.2 refuses the config (exit 1, "was written by a
+newer version") and changes nothing. Before you install it, remove each
+profile added since and rename each renamed one back, with this release; or
+put back a copy of the config made before the first such change.
 
 ## What the export carries
 

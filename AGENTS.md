@@ -16,15 +16,15 @@ stays on the cli-common tag medical-common pins.
 | File | Owns |
 |---|---|
 | `src/cli.rs` | the clap tree |
-| `src/app.rs` | the commands, argument checks, output; `Env` (where sign-ins are kept, whether the run is hermetic, whether it may prompt, and a stub's address) and `run`, which the in-process tests call |
+| `src/app.rs` | the commands, argument checks, output; `Env` (where sign-ins are kept, whether the run is hermetic, whether it may prompt, a stub's address and the config's lock folder), `Profiled` (what `profiles` removes) and `run`, which the in-process tests call |
 | `src/auth.rs` | `auth login` (stdin, environment, 1Password, browser, `--code`), `status`, `logout`, `reset`; `LoginSettings`, the profile's clinic and label in config |
 | `src/srp.rs` | Cognito's SRP: the password's proof, never the password |
 | `src/cognito.rs` | the Cognito calls: sign-in, the texted code, renewal, revocation, and how its errors map to exit codes |
 | `src/endpoints.rs` | Salve's hosts, as constants, or a loopback stub's |
 | `src/salve.rs` | the GraphQL client, the file links and downloads, `check_read`, and how answers map to exit codes |
 | `src/queries.rs` | every query salve sends, as the web app writes it |
-| `src/live.rs` | a stored sign-in as a reader: renews lapsing tokens and writes them back |
-| `src/session.rs` | `SessionStore`: a profile's sign-in in the vault, keyed `<profile>/<clinic>/<label>`, and the waiting sign-in's slot; the only code that knows where they live |
+| `src/live.rs` | a stored sign-in as a reader: renews lapsing tokens under the refresh lock and writes them back |
+| `src/session.rs` | `SessionStore`: a profile's sign-in in the vault, keyed `<storage name>/<clinic>/<label>`, the waiting sign-in's slot, and the refresh lock around every write; the only code that knows where they live |
 | `src/model.rs` | Salve's answers, every field optional and lenient about its JSON type |
 | `src/pull.rs` | `Reader`, the documents listing and the export: every list in order, both messagings, skips, `--since` |
 | `src/fhir.rs` | the FHIR mapping, by hand |
@@ -64,18 +64,30 @@ These come from the household's plan and are not negotiable.
 
 ## Profiles and sign-ins
 
-A profile is cli-common's (`pk_cli_config::profile`, DESIGN.md §2.5):
-configured in salve's config (`profiles add`), resolved by
-`profile::resolve` (missing, malformed or unknown is exit 2 listing the
-configured names; a lone profile is never picked). A profile's settings
-(clinic id and name, label) are saved by its first successful sign-in.
+A profile is cli-common's (`pk_cli_config::profile`, DESIGN.md §2.5), and
+`profiles` is its `ProfilesWithoutAdopt`. A command that uses a sign-in calls
+`Ctx::profile` (`require_profile`) before any other work: a missing or
+unknown `--profile` is exit 2, listing the configured names. Nothing else
+picks one. A new command goes into the table in `tests/profile_required.rs`.
+
+Pass the `StoredProfile` on, not its name: `storage()` is for keys, `name()`
+for messages. A rename then moves nothing. Config writes go through
+`ConfigStore::update`, with the request done before it.
 
 A sign-in is one vault entry (`pk_cli_auth::vault::Vault::for_binary`: one
 keychain item, `vault-key` in `piekstra.salve`, and an encrypted file per
-entry under `~/.config/salve/vault/`). A sign-in waiting on its code is the
-entry `pending/<profile>`, through `pk_cli_auth::otp`'s parking slot, for
-at most `auth::CODE_WINDOW_SECS`. `profiles remove` removes the sign-in and
-the browser profile before the profile; `auth reset` is `Vault::clear`.
+entry under `~/.config/salve/vault/`). Its name comes from the profile's
+settings (clinic and label), so a sign-in saves those before the session, and
+`auth logout` and `profiles remove` can delete it without the vault's key. A
+sign-in waiting on its code is the entry `pending/<storage name>`, through
+`pk_cli_auth::otp`'s parking slot, for at most `auth::CODE_WINDOW_SECS`;
+`pending` is in `reserved_names`, so no new profile is called that.
+
+Every write and removal of a session goes through `SessionStore::lock`,
+renewals included; the lock is not re-entrant. Tokens salve drops are ended
+at Salve while they are still stored: a replaced sign-in, a sign-in that did
+not store, `auth logout`, `profiles remove`, `profiles leftovers --remove`.
+`auth reset` is the one that does not.
 
 ## Salve
 
@@ -105,11 +117,15 @@ nothing beyond loopback, and reads no real record.
   with sign-ins in `Vault::new(MemoryKeys, dir)` and prompts off: the parked
   code, export, both messagings, skips, renewal, a revoked sign-in, refused
   passwords and codes, documents, the passthrough's refusals, sign-out,
-  reset. It asserts the password is never sent and nothing writes.
+  reset, a profile that goes or is renamed meanwhile (`Stub::meanwhile`),
+  and what v0.1.2 wrote (`tests/fixtures/written-by-v0.1.2.json`). It asserts the password is never sent and nothing writes.
 - `tests/cli_surface.rs`: the binary, with `SALVE_KEYCHAIN_SERVICE` set to
   an empty service and a per-test `XDG_CONFIG_HOME`; only paths that store
   nothing: every `--help`, exit codes, the JSON error, `info`, completions,
   `NO_COLOR`, a refused sign-in against the stub.
+- `tests/profile_required.rs`: medical-common's shared tests over salve's
+  command table: each command without its profile, with any look in the vault
+  or request failing the run.
 - `tests/srp_vector.rs`: the SRP maths against AWS's reference client.
 - `tests/fixture_shapes.rs`: the models over the fixtures, and each
   fixture's keys against its query's selection.

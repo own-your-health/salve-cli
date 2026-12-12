@@ -72,7 +72,9 @@ fn every_command_has_help() {
         &["profiles"],
         &["profiles", "list"],
         &["profiles", "add"],
+        &["profiles", "rename"],
         &["profiles", "remove"],
+        &["profiles", "leftovers"],
         &["orgs", "list"],
         &["patients", "list"],
         &["records", "export"],
@@ -184,17 +186,17 @@ fn there_is_no_default_profile() {
         .args(["patients", "list"])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("configured: adult1"));
+        .stderr(predicate::str::contains("adult1"));
     t.cmd()
         .args(["patients", "list", "--profile", "adult2"])
         .assert()
         .code(2);
-    // The environment's fallback is read.
+    // Nor does the variable v0.1.2 read stand in for the flag.
     t.cmd()
         .env("SALVE_PROFILE", "adult1")
         .args(["patients", "list"])
         .assert()
-        .code(3);
+        .code(2);
 }
 
 #[test]
@@ -233,6 +235,10 @@ fn a_profile_with_no_sign_in_is_exit_3() {
 #[test]
 fn destructive_commands_ask_or_need_force() {
     let t = T::new();
+    t.cmd()
+        .args(["auth", "reset", "--force", "--profile", "adult1"])
+        .assert()
+        .code(2);
     t.cmd().args(["-q", "profiles", "add", "adult1"]).assert().success();
     t.cmd().args(["profiles", "remove", "adult1"]).assert().code(6);
     t.cmd().args(["auth", "reset"]).assert().code(6);
@@ -243,7 +249,7 @@ fn destructive_commands_ask_or_need_force() {
     t.cmd()
         .args(["profiles", "remove", "adult1", "--force"])
         .assert()
-        .code(4);
+        .code(2);
 }
 
 #[test]

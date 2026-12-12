@@ -1,6 +1,6 @@
 //! Salve as a stored sign-in reads it: each call with the ID token, renewed
 //! from the refresh token when it is about to lapse or Salve refuses it, and
-//! the renewed tokens written back to the vault.
+//! the renewed tokens written back to the vault, under the refresh lock.
 //!
 //! A token that worked and is then refused has lapsed, so it is renewed and
 //! the call sent once more. A token refused right after its renewal is not
@@ -9,6 +9,8 @@
 
 use std::cell::{Cell, RefCell};
 
+use pk_cli_auth::profile::store_renewal;
+use pk_cli_config::profile::Profiles;
 use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::Secret;
 use serde_json::Value;
@@ -30,6 +32,7 @@ pub struct Live<'a> {
     session: RefCell<Session>,
     store: &'a SessionStore,
     key: Key,
+    profiles: &'a dyn Fn() -> Result<Profiles, CliError>,
     renewals: Cell<u32>,
     /// The token was renewed and has not yet been taken.
     fresh: Cell<bool>,
@@ -48,6 +51,7 @@ impl<'a> Live<'a> {
         store: &'a SessionStore,
         key: Key,
         session: Session,
+        profiles: &'a dyn Fn() -> Result<Profiles, CliError>,
         now: &'a dyn Fn() -> u64,
     ) -> Result<Live<'a>, CliError> {
         let ep = Endpoints::of_session(session.stub.as_deref())?;
@@ -57,6 +61,7 @@ impl<'a> Live<'a> {
             session: RefCell::new(session),
             store,
             key,
+            profiles,
             renewals: Cell::new(0),
             fresh: Cell::new(false),
             now,
@@ -72,15 +77,25 @@ impl<'a> Live<'a> {
         self.renewals.get()
     }
 
+    /// One renewal of the stored session, unless another salve has replaced
+    /// the tokens this run holds: then those are used. One whose profile or
+    /// sign-in was removed meanwhile is not stored again.
     fn renew(&self) -> Result<(), CliError> {
         self.renewals.set(self.renewals.get() + 1);
         self.fresh.set(true);
-        let refresh = Secret::new(self.session.borrow().refresh_token.expose());
-        let device = self.session.borrow().device_key();
-        let t = self.cognito.refresh(&refresh, device.as_deref())?;
-        let mut s = self.session.borrow_mut();
-        s.renewed(t, (self.now)());
-        self.store.put(&self.key, &s)
+        let held = Secret::new(self.session.borrow().id_token.expose());
+        let renewed = self.store.lock.renew(
+            || self.store.load(&self.key),
+            |stored| stored.id_token.expose() == held.expose() || stored.lapsing((self.now)()),
+            |mut s| {
+                let t = self.cognito.refresh(&s.refresh_token, s.device_key().as_deref())?;
+                s.renewed(t, (self.now)());
+                store_renewal(self.profiles, &self.key.profile, |_| self.store.put(&self.key, &s))?;
+                Ok(s)
+            },
+        )?;
+        *self.session.borrow_mut() = renewed;
+        Ok(())
     }
 
     /// `call` with the current tokens: renewed first when a run starts with

@@ -15,14 +15,19 @@
 //! ([`Env::hermetic`]), nothing touches the real browser profiles.
 
 use pk_cli_auth::otp::{CodeSent, OtpCode, OtpLogin, OtpTransport, ParkingSlot};
+use pk_cli_auth::profile::{browser_signin, remove_with_browser, store_signin};
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_browser::{BrowserError, Capture, HostRule, Launch};
-use pk_cli_config::profile::ProfileName;
+use pk_cli_config::profile::command::DropEntry;
+use pk_cli_config::profile::leftovers::{Leftover as LeftBehind, Leftovers, LeftoversArgs};
+use pk_cli_config::profile::{Profiles, StorageName, StoredProfile};
+use pk_cli_config::ConfigStore;
 use pk_cli_core::{output, CliError, Reason};
 use pk_cli_secrets::{OnePassword, OpRef, Secret};
 use serde_json::{json, Value};
+use std::cell::{Cell, OnceCell};
 
-use crate::app::Env;
+use crate::app::{configured, Config, Env};
 use crate::cli::{LoginCmd, BIN};
 use crate::cognito::{Cognito, Step, Tokens};
 use crate::endpoints::{Endpoints, CLIENT_ID};
@@ -52,11 +57,13 @@ pub struct LoginSettings {
 
 impl LoginSettings {
     /// The vault entry of the profile's sign-in, once it has signed in.
-    pub fn key(&self, profile: &ProfileName) -> Option<Key> {
+    /// A sign-in saves its label; settings without one are read as an entry
+    /// under the name the profile was added with, which a rename keeps.
+    pub fn key(&self, profile: &StoredProfile) -> Option<Key> {
         Some(Key {
             profile: profile.clone(),
             org: org_segment(self.clinic_id.as_deref()?),
-            patient: self.label.clone().unwrap_or_else(|| profile.to_string()),
+            patient: self.label.clone().unwrap_or_else(|| profile.storage().to_string()),
         })
     }
 }
@@ -96,9 +103,22 @@ enum Source<'a> {
     Code(OtpCode),
 }
 
-/// The sign-in's outcome, for the caller to store with the profile.
-pub struct LoggedIn {
-    pub settings: LoginSettings,
+/// What Salve issued to a sign-in that is not stored yet, to end there
+/// should it not be.
+struct Issued {
+    access: Secret,
+    refresh: Option<Secret>,
+    /// The device Salve confirmed.
+    device: Option<String>,
+}
+
+/// What storing a sign-in did.
+struct Kept {
+    session: Session,
+    /// The sign-in it replaced, as it was when it was replaced.
+    replaced: Option<Session>,
+    /// Whether the entry the profile had under another clinic went.
+    old_entry: Result<(), CliError>,
 }
 
 /// The texted code's half of the sign-in, for the shared one-time-code
@@ -141,16 +161,21 @@ impl OtpTransport for SmsTransport<'_> {
     }
 }
 
+/// `auth login`: sign in, then store the session and the profile's settings
+/// together under the refresh lock, unless the profile was removed
+/// meanwhile. A sign-in that is not stored is ended at Salve.
 #[allow(clippy::too_many_arguments)]
 pub fn login(
     cmd: &LoginCmd,
-    profile: &ProfileName,
+    signed_in: &StoredProfile,
     stored: &LoginSettings,
+    config: &ConfigStore,
     env: &Env,
     interactive: bool,
     json: bool,
     quiet: bool,
-) -> Result<LoggedIn, CliError> {
+) -> Result<(), CliError> {
+    let profile = signed_in.name();
     // Flags first: a refused combination reaches neither the keychain, nor
     // 1Password, nor Salve.
     let code = cmd.code.resolve()?;
@@ -194,22 +219,25 @@ pub fn login(
         .or_else(|| stored.label.clone())
         .unwrap_or_else(|| profile.to_string());
     check_label(&label)?;
-    if stored.label.as_deref().is_some_and(|l| l != label) {
-        return Err(CliError::Usage(format!(
-            "profile `{profile}` keeps its sign-in as `{}`; `{BIN} auth logout --profile {profile}` first to \
-             change the label",
-            stored.label.as_deref().unwrap_or_default()
-        )));
-    }
     let endpoints = env.endpoints()?;
 
     let store = (env.sessions)()?;
+    let kept_as = stored.key(signed_in);
+    if let Some(kept) = kept_as.as_ref().filter(|k| k.patient != label) {
+        if store.contains(kept)? {
+            return Err(CliError::Usage(format!(
+                "profile `{profile}` keeps its sign-in as `{}`; `{BIN} auth logout --profile {profile}` first to \
+                 change the label",
+                kept.patient
+            )));
+        }
+    }
     // Before anything is read or sent, so no sign-in is spent on one that
     // would not be stored. A `--code` finishes a sign-in that already
     // passed this check.
     if !matches!(source, Source::Code(_)) {
-        if let Some(key) = stored.key(profile) {
-            let previous = match store.get(&key) {
+        if let Some(key) = &kept_as {
+            let previous = match store.get(key) {
                 Ok(found) => found,
                 Err(e) if e.reason() == Some(Reason::CredentialUnreadable) => None,
                 Err(e) => return Err(e),
@@ -228,7 +256,7 @@ pub fn login(
         _ => None,
     };
     let cognito = Cognito::new(&endpoints)?;
-    let slot = store.slot(profile);
+    let slot = store.slot(signed_in.storage());
     let finish_code = |waiting: Option<(Secret, String, Option<String>)>,
                        code: Option<&OtpCode>|
      -> Result<Tokens, CliError> {
@@ -248,127 +276,200 @@ pub fn login(
                     };
                     // The shared flow's message names the command without the
                     // profile; say it once, with it.
-                    let message = if e.message().starts_with("a verification code was sent") {
-                        format!(
+                    let error = if e.message().starts_with("a verification code was sent") {
+                        // Nothing was refused, so it carries no reason.
+                        CliError::Auth(format!(
                             "Salve texted a code to {}",
                             parked.sent_to_hint.as_deref().unwrap_or("the account's phone")
-                        )
+                        ))
                     } else {
-                        without_retry(e.message()).to_string()
+                        CliError::Auth(without_retry(e.message()).to_string())
+                            .because(e.reason().unwrap_or(Reason::CredentialRefused))
                     };
-                    CliError::Auth(message)
-                        .because(e.reason().unwrap_or(Reason::CredentialRefused))
+                    error
                         .with_remedy(format!(
                             "printf '%s' <CODE> | {BIN} auth login --profile {profile} --code -, within about 3 minutes of the text"
                         ))
                 })
     };
     let now = crate::live::unix_now();
-    let tokens = match source {
-        Source::Code(code) => finish_code(None, Some(&code))?,
-        Source::Piped | Source::OpItem(_) => {
-            let (email, password) = match piped_pair {
-                Some(pair) => pair,
-                None => {
-                    let (user_ref, password_ref) = op_refs.expect("parsed above");
-                    let op = OnePassword::new();
-                    (op.read(&user_ref)?, op.read(&password_ref)?)
+    let issued: OnceCell<Issued> = OnceCell::new();
+    let device_confirmed: Cell<Option<bool>> = Cell::new(None);
+    // Salve issued `tokens`: confirm the sign-in's device, since Salve's pool
+    // tracks devices and renews only for a confirmed one, then read the
+    // account.
+    let accept = |tokens: Tokens| -> Result<Session, CliError> {
+        device_confirmed.set(tokens.new_device.as_ref().map(|device| {
+            let done = cognito.confirm_device(&tokens.access_token, device);
+            if let Err(e) = &done {
+                eprintln!(
+                    "warning: Salve did not confirm this sign-in's device ({}); the sign-in works for an hour, and its renewal will then be refused",
+                    e.message()
+                );
+            }
+            done.is_ok()
+        }));
+        let confirmed = tokens
+            .new_device
+            .as_ref()
+            .filter(|_| device_confirmed.get() == Some(true));
+        issued.get_or_init(|| Issued {
+            access: Secret::new(tokens.access_token.expose()),
+            refresh: tokens.refresh_token.as_ref().map(|r| Secret::new(r.expose())),
+            device: confirmed.map(|d| d.key.clone()),
+        });
+        read_account(&endpoints, tokens, now, quiet)
+    };
+    let load = || configured(config);
+    let keep = |session: Session| keep(session, signed_in, &label, config, &store);
+    let done = match source {
+        Source::Browser => browser_signin(
+            &store.lock,
+            load,
+            signed_in,
+            || {
+                accept(browser_tokens(
+                    signed_in,
+                    &endpoints,
+                    cmd.browser.fresh_profile,
+                    env.hermetic,
+                    quiet,
+                )?)
+            },
+            |_, session| keep(session),
+            |storage| forget_browser(env, storage),
+        ),
+        Source::Code(_) | Source::Piped | Source::OpItem(_) => (|| {
+            // The password or the code is spent only once the lock is known
+            // to work.
+            store.lock.before_signin()?;
+            let tokens = match source {
+                Source::Code(code) => finish_code(None, Some(&code))?,
+                _ => {
+                    let (email, password) = match piped_pair {
+                        Some(pair) => pair,
+                        None => {
+                            let (user_ref, password_ref) = op_refs.expect("parsed above");
+                            let op = OnePassword::new();
+                            (op.read(&user_ref)?, op.read(&password_ref)?)
+                        }
+                    };
+                    match cognito.sign_in(&email, &password, now)? {
+                        Step::Done(t) => t,
+                        Step::SmsCode {
+                            session,
+                            user_id,
+                            sent_to,
+                        } => finish_code(Some((session, user_id, sent_to)), None)?,
+                    }
                 }
             };
-            match cognito.sign_in(&email, &password, now)? {
-                Step::Done(t) => t,
-                Step::SmsCode {
-                    session,
-                    user_id,
-                    sent_to,
-                } => finish_code(Some((session, user_id, sent_to)), None)?,
-            }
-        }
-        Source::Browser => browser_tokens(profile, &endpoints, cmd.browser.fresh_profile, env.hermetic, quiet)?,
+            let session = accept(tokens)?;
+            store_signin(&store.lock, load, signed_in, |_| keep(session))
+        })(),
     };
-    // Salve's pool tracks devices and renews only for a confirmed one.
-    let device_confirmed = tokens.new_device.as_ref().map(|device| {
-        let done = cognito.confirm_device(&tokens.access_token, device);
-        if let Err(e) = &done {
-            eprintln!(
-                "warning: Salve did not confirm this sign-in's device ({}); the sign-in works for an hour, and its renewal will then be refused",
-                e.message()
-            );
-        }
-        done.is_ok()
-    });
-    let device = tokens
-        .new_device
-        .as_ref()
-        .filter(|_| device_confirmed == Some(true))
-        .map(|d| d.key.clone());
-    let access = Secret::new(tokens.access_token.expose());
-    let refresh = tokens.refresh_token.as_ref().map(|r| Secret::new(r.expose()));
-    // Until the new sign-in is stored, an error ends it at Salve as well, so
-    // nothing of a sign-in salve does not hold stays there.
-    // The entry this sign-in replaces: kept if this one fails, ended at
-    // Salve once this one is stored.
-    let old_key = stored.key(profile);
-    let replaced = old_key.as_ref().and_then(|k| store.get(k).ok().flatten());
-    let stored_new = (|| {
-        let session = read_account(&endpoints, tokens, now, quiet)?;
-        let settings = LoginSettings {
-            clinic_id: Some(session.clinic_id.clone()),
-            clinic: session.clinic_name.clone(),
-            label: Some(label),
-        };
-        let key = settings.key(profile).expect("a clinic id is set");
-        store.put(&key, &session)?;
-        Ok::<_, CliError>((session, settings, key))
-    })();
-    let (session, settings, key) = match stored_new {
-        Ok(stored) => stored,
+    let kept = match done {
+        Ok(kept) => kept,
         Err(e) => {
-            // A `--browser` sign-in can hand back the stored entry's own
-            // tokens or device: those stay, as the entry does.
-            let ends = match &replaced {
-                Some(kept) => kept.not_shared_with(refresh.as_ref(), device.as_deref()),
-                None => Leftover {
-                    device,
-                    refresh_token: refresh.is_some(),
-                },
-            };
-            end_unstored(&cognito, &access, refresh.as_ref(), ends);
+            if let Some(new) = issued.get() {
+                end_unstored(&cognito, new, stored_now(signed_in, config, &store).as_ref());
+            }
             return Err(e);
         }
     };
-    if let Some(old) = old_key.filter(|k| *k != key) {
-        // The account now reads another clinic: the old entry goes.
-        store.delete(&old)?;
-    }
     // The sign-in this one replaces ends at Salve, its device first.
-    if let Some(old) = replaced {
-        end_at_salve(&old, old.not_carried_by(&session), "the replaced sign-in");
+    if let Some(old) = &kept.replaced {
+        end_at_salve(old, old.not_carried_by(&kept.session), "the replaced sign-in");
     }
+    kept.old_entry?;
     if !quiet {
         eprintln!(
             "Salve sign-in stored for profile `{profile}` ({})",
-            session.clinic_name.as_deref().unwrap_or("its clinic")
+            kept.session.clinic_name.as_deref().unwrap_or("its clinic")
         );
     }
     if json {
-        output::json(&login_json(device_confirmed));
+        output::json(&login_json(device_confirmed.get()));
     }
-    Ok(LoggedIn { settings })
+    Ok(())
 }
 
-/// Ends `ends` of a sign-in salve did not store at Salve: the device it
-/// confirmed, then the sign-in. A failure is a warning.
-fn end_unstored(cognito: &Cognito, access: &Secret, refresh: Option<&Secret>, ends: Leftover) {
+/// Store a sign-in, with the refresh lock held. The settings go first: they
+/// name its entry, so whatever is stored can be found and removed without the
+/// vault's key. If the session then does not store, they are put back.
+fn keep(
+    session: Session,
+    signed_in: &StoredProfile,
+    label: &str,
+    config: &ConfigStore,
+    store: &SessionStore,
+) -> Result<Kept, CliError> {
+    let settings = LoginSettings {
+        clinic_id: Some(session.clinic_id.clone()),
+        clinic: session.clinic_name.clone(),
+        label: Some(label.to_string()),
+    };
+    let key = settings.key(signed_in).expect("a clinic id is set");
+    let set = |to: &LoginSettings| {
+        config.update(|cfg: &mut Config| {
+            let name = cfg.profiles.holder(signed_in)?;
+            let before: LoginSettings = cfg.profiles.settings(&name)?;
+            cfg.profiles.set_settings(&name, to)?;
+            Ok(before)
+        })
+    };
+    let before = set(&settings)?;
+    let old_key = before.key(signed_in);
+    let replaced = old_key.as_ref().and_then(|k| store.get(k).ok().flatten());
+    if let Err(failed) = store.put(&key, &session) {
+        return Err(match set(&before) {
+            Ok(_) => failed,
+            Err(e) => failed.with_note(format_args!("the profile's clinic was not put back: {}", e.message())),
+        });
+    }
+    // The account now reads another clinic: the old entry goes.
+    let old_entry = match old_key.filter(|k| *k != key) {
+        Some(old) => store.delete(&old).map(drop).map_err(|e| {
+            e.with_note(
+                "the sign-in is stored; the one for the clinic read before is still in the vault until `auth reset`",
+            )
+        }),
+        None => Ok(()),
+    };
+    Ok(Kept {
+        session,
+        replaced,
+        old_entry,
+    })
+}
+
+/// The session the profile has now, if it is there and reads.
+fn stored_now(profile: &StoredProfile, config: &ConfigStore, store: &SessionStore) -> Option<Session> {
+    let profiles = configured(config).ok()?;
+    let settings: LoginSettings = profiles.settings(&profiles.holder(profile).ok()?).ok()?;
+    store.get(&settings.key(profile)?).ok()?
+}
+
+/// Ends a sign-in salve did not store at Salve: the device it confirmed, then
+/// the sign-in, less what `kept` shares: a `--browser` sign-in can hand back
+/// the stored entry's own tokens or device. A failure is a warning.
+fn end_unstored(cognito: &Cognito, new: &Issued, kept: Option<&Session>) {
+    let ends = match kept {
+        Some(kept) => kept.not_shared_with(new.refresh.as_ref(), new.device.as_deref()),
+        None => Leftover {
+            device: new.device.clone(),
+            refresh_token: new.refresh.is_some(),
+        },
+    };
     if let Some(d) = &ends.device {
-        if let Err(e) = cognito.forget_device(access, d) {
+        if let Err(e) = cognito.forget_device(&new.access, d) {
             eprintln!(
                 "warning: Salve still lists the device of a sign-in salve did not store: {}",
                 e.message()
             );
         }
     }
-    if let Some(r) = refresh.filter(|_| ends.refresh_token) {
+    if let Some(r) = new.refresh.as_ref().filter(|_| ends.refresh_token) {
         if let Err(e) = cognito.revoke(r) {
             eprintln!(
                 "warning: Salve still holds a sign-in salve did not store: {}",
@@ -379,6 +480,7 @@ fn end_unstored(cognito: &Cognito, access: &Secret, refresh: Option<&Secret>, en
 }
 
 /// What ending a stored sign-in at Salve did; `None` for what was not asked.
+#[derive(Default)]
 struct Ended {
     device_forgotten: Option<bool>,
     revoked: Option<bool>,
@@ -389,10 +491,7 @@ struct Ended {
 /// one is renewed for it), then the sign-in. A failure is a warning naming
 /// `what`.
 fn end_at_salve(s: &Session, ends: Leftover, what: &str) -> Ended {
-    let mut ended = Ended {
-        device_forgotten: None,
-        revoked: None,
-    };
+    let mut ended = Ended::default();
     if ends.device.is_none() && !ends.refresh_token {
         return ended;
     }
@@ -591,12 +690,13 @@ fn storage_expression() -> String {
 /// code included, and the capture reads the tokens once the page keeps
 /// them.
 fn browser_tokens(
-    profile: &ProfileName,
+    signed_in: &StoredProfile,
     endpoints: &Endpoints,
     fresh: bool,
     hermetic: bool,
     quiet: bool,
 ) -> Result<Tokens, CliError> {
+    let profile = signed_in.name();
     let scratch = fresh || hermetic;
     if scratch && !fresh && !quiet {
         eprintln!(
@@ -614,7 +714,7 @@ fn browser_tokens(
         .hint("sign in on Salve's page, code included; the window closes once Salve shows your home page");
     let launch = Launch::new(BIN)
         .url(format!("{}/login", endpoints.portal))
-        .profile_name(profile.as_str())
+        .profile_name(signed_in.storage())
         .fresh_profile(scratch)
         .login_hint(format!("{BIN} auth login --browser --profile {profile}"))
         .quiet(quiet);
@@ -649,18 +749,20 @@ fn browser_tokens(
 
 /// `auth status`: local facts, and with `check` one read of Salve.
 pub fn status(
-    profile: &ProfileName,
+    stored_profile: &StoredProfile,
     settings: &LoginSettings,
     check: bool,
+    config: &ConfigStore,
     env: &Env,
     json: bool,
     quiet: bool,
 ) -> Result<(), CliError> {
-    let store = match settings.key(profile) {
+    let profile = stored_profile.name();
+    let store = match settings.key(stored_profile) {
         None => None,
         Some(_) => Some((env.sessions)()?),
     };
-    let (stored, session) = match (settings.key(profile), &store) {
+    let (stored, session) = match (settings.key(stored_profile), &store) {
         (Some(key), Some(store)) => match store.get(&key) {
             Ok(session) => (session.is_some(), session),
             Err(e) if e.reason() == Some(Reason::CredentialUnreadable) => {
@@ -673,10 +775,10 @@ pub fn status(
     };
     let signed_in_at = session.as_ref().map(|s| s.signed_in_at.clone());
     let clinic = session.as_ref().and_then(|s| s.clinic_name.clone());
-    let valid = match (session, check, &store, settings.key(profile)) {
+    let valid = match (session, check, &store, settings.key(stored_profile)) {
         (Some(s), true, Some(store), Some(key)) => {
-            let now = crate::live::unix_now;
-            let live = Live::new(store, key, s, &now)?;
+            let (profiles, now) = (|| configured(config), crate::live::unix_now);
+            let live = Live::new(store, key, s, &profiles, &now)?;
             match live.query(&queries::PATIENT_ID, &json!({})) {
                 Ok(_) => Some(true),
                 Err(e) if e.is_auth() => Some(false),
@@ -694,7 +796,7 @@ pub fn status(
             eprintln!("{KEYCHAIN_SERVICE_ENV} is set, so the kept browser profile is not reported");
         }
     } else {
-        match pk_cli_browser::named_profile_exists(BIN, profile.as_str()) {
+        match pk_cli_browser::named_profile_exists(BIN, stored_profile.storage()) {
             Ok(kept) => status.browser_profile = Some(kept),
             Err(e) => eprintln!("warning: {e}"),
         }
@@ -774,13 +876,13 @@ impl LoggedOut {
 }
 
 pub fn logout(
-    profile: &ProfileName,
+    profile: &StoredProfile,
     settings: &LoginSettings,
     env: &Env,
     json: bool,
     quiet: bool,
 ) -> Result<(), CliError> {
-    let done = forget_login(profile, settings, true, env)?;
+    let done = forget_login(profile, settings, env)?;
     if json {
         output::json(&done.to_json());
     } else if !quiet {
@@ -789,66 +891,163 @@ pub fn logout(
     Ok(())
 }
 
-/// What a login keeps, removed: the sign-in (revoked at Salve first when
-/// `at_salve`, which a failure to reach it does not stop), any sign-in
-/// waiting on a code, then the browser profile, which a hermetic run
-/// leaves alone.
-pub fn forget_login(
-    profile: &ProfileName,
-    settings: &LoginSettings,
-    at_salve: bool,
-    env: &Env,
-) -> Result<LoggedOut, CliError> {
-    let mut revoked = None;
-    let mut device_forgotten = None;
-    let mut removed = false;
-    let store: Option<SessionStore> = match settings.key(profile) {
-        Some(_) => Some((env.sessions)()?),
-        None => None,
-    };
-    if let (Some(key), Some(store)) = (settings.key(profile), &store) {
-        let session = match store.get(&key) {
-            Ok(s) => s,
-            Err(e) if e.reason() == Some(Reason::CredentialUnreadable) => None,
-            Err(e) => return Err(e),
-        };
-        if let (Some(s), true) = (&session, at_salve) {
-            let ended = end_at_salve(s, s.whole(), "this sign-in");
-            device_forgotten = ended.device_forgotten;
-            revoked = ended.revoked;
+/// The session under `key`, to end at Salve before it is removed. One that
+/// cannot be read, its key lost or itself damaged, is `Err` in the answer,
+/// with a warning: it goes all the same.
+fn to_end(store: &SessionStore, key: &Key) -> Result<Result<Option<Session>, Ended>, CliError> {
+    match store.get(key) {
+        Ok(found) => Ok(Ok(found)),
+        Err(e) if session::unreadable_entry(&e) => {
+            eprintln!("warning: Salve was not told to end this sign-in: {}", e.message());
+            Ok(Err(Ended {
+                device_forgotten: None,
+                revoked: Some(false),
+            }))
         }
-        removed = store.delete(&key)?;
-        store.slot(profile).clear()?;
+        Err(e) => Err(e),
     }
-    let browser = if env.hermetic {
-        None
-    } else {
-        Some(pk_cli_browser::forget_named_profile(BIN, profile.as_str()).map_err(CliError::from)?)
+}
+
+/// What a login keeps, removed: the sign-in, ended at Salve first (a failure
+/// to reach it, or to read the sign-in, does not stop the removal), any
+/// sign-in waiting on a code, then the browser profile, which a hermetic run
+/// leaves alone.
+fn forget_login(profile: &StoredProfile, settings: &LoginSettings, env: &Env) -> Result<LoggedOut, CliError> {
+    let store = (env.sessions)()?;
+    let key = settings.key(profile);
+    let ended = match key.as_ref().map(|k| to_end(&store, k)).transpose()? {
+        Some(Ok(Some(s))) => end_at_salve(&s, s.whole(), "this sign-in"),
+        Some(Err(unread)) => unread,
+        Some(Ok(None)) | None => Ended::default(),
+    };
+    let removed = store.lock.forget(|| store.forget(profile, key.as_ref()))?;
+    let browser = match env.hermetic {
+        true => None,
+        false => Some(forget_browser(env, profile.storage())?),
     };
     Ok(LoggedOut {
         session_removed: removed,
-        revoked,
-        device_forgotten,
+        revoked: ended.revoked,
+        device_forgotten: ended.device_forgotten,
         browser_profile_removed: browser,
     })
 }
 
+/// The kept browser profile, which a hermetic run leaves alone.
+fn forget_browser(env: &Env, storage: &StorageName) -> Result<bool, BrowserError> {
+    if env.hermetic {
+        return Ok(false);
+    }
+    pk_cli_browser::forget_named_profile(BIN, storage)
+}
+
+// -------------------------------------------------------------- profiles
+
+/// `profiles remove`: the browser profile, then the sign-in, ended at Salve
+/// first, then the config entry. The session is read before anything goes, so
+/// a keychain that does not answer leaves the profile whole; one whose key is
+/// lost goes unended, with a warning. The settings that name the entry are
+/// read again with the lock held, after any sign-in that was finishing.
+pub fn remove_login(
+    gone: &StoredProfile,
+    config: &ConfigStore,
+    env: &Env,
+    drop_entry: DropEntry<'_>,
+) -> Result<(), CliError> {
+    let store = (env.sessions)()?;
+    let key = || -> Result<Option<Key>, CliError> {
+        let profiles = configured(config)?;
+        let settings: LoginSettings = profiles.settings(&profiles.holder(gone)?)?;
+        Ok(settings.key(gone))
+    };
+    let session = key()?.map(|k| to_end(&store, &k)).transpose()?;
+    forget_browser(env, gone.storage())?;
+    if let Some(Ok(Some(s))) = session {
+        end_at_salve(&s, s.whole(), "this sign-in");
+    }
+    let delete = || store.forget(gone, key()?.as_ref());
+    remove_with_browser(&store.lock, gone, |s| forget_browser(env, s), delete, drop_entry).map(drop)
+}
+
+/// What `profiles leftovers` looks at: the vault, and the browser profiles
+/// unless the run is hermetic.
+pub fn leftovers(env: &Env, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+    (env.sessions)()?.leftovers(args, found)?;
+    if !env.hermetic {
+        for storage in pk_cli_browser::named_profiles(BIN)? {
+            found.browser_profile(storage);
+        }
+    }
+    Ok(())
+}
+
+/// The browser profile first: it is the step that refuses (a Chrome still
+/// open on it), with the sign-in then left in place. Then the sign-in, ended
+/// at Salve while its tokens are still here.
+pub fn remove_leftover(env: &Env, left: &LeftBehind) -> Result<(), CliError> {
+    let store = (env.sessions)()?;
+    let sessions = match left.entries {
+        0 => Vec::new(),
+        _ => store.left_under(&left.storage_name)?,
+    };
+    forget_browser(env, &left.storage_name)?;
+    for session in sessions {
+        match session {
+            Some(s) => drop(end_at_salve(&s, s.whole(), "a removed sign-in")),
+            None => eprintln!(
+                "warning: an entry under `{}` does not read, so Salve was not told to end it",
+                left.storage_name
+            ),
+        }
+    }
+    store.remove_leftover(left)
+}
+
 // ----------------------------------------------------------------- reset
 
-/// `auth reset`: every profile's sign-in and the vault's key, for a key
-/// that is lost or damaged. Asks on a terminal and needs `--force`
-/// otherwise (exit 6), decided before the vault is opened.
-pub fn reset(force: bool, interactive: bool, env: &Env, json: bool, quiet: bool) -> Result<(), CliError> {
-    pk_cli_core::confirm::require_confirmable(
-        force,
-        interactive,
-        "remove every profile's Salve sign-in and the vault's key",
-    )?;
-    pk_cli_core::confirm::confirm(
-        force,
-        "Remove every profile's stored Salve sign-in and the vault's key? Each profile signs in again after",
-    )?;
-    let removed = (env.sessions)()?.clear()?;
+/// What `auth reset` asks. One vault serves every `--config`, so it names
+/// how many sign-ins no profile of this one has, when the vault can be
+/// listed without a keychain dialog; its key is often why one resets it.
+fn reset_question(store: &SessionStore, load: impl FnOnce() -> Result<Profiles, CliError>) -> String {
+    let quietly = LeftoversArgs {
+        no_dialog: true,
+        ..Default::default()
+    };
+    let others = load().and_then(|profiles| {
+        let mut found = Leftovers::new(BIN, &profiles)?;
+        found.reserve(session::PENDING);
+        store.leftovers(&quietly, &mut found)?;
+        Ok(found.list().leftovers.iter().map(|l| l.entries).sum::<usize>())
+    });
+    let others = match others {
+        Ok(0) | Err(_) => String::new(),
+        Ok(1) => ", 1 of them of no profile in this config".into(),
+        Ok(n) => format!(", {n} of them of no profile in this config"),
+    };
+    format!(
+        "Remove every Salve sign-in in {BIN}'s vault{others}, and the vault's key, without telling Salve? Every \
+         --config shares the vault. Each profile signs in again after"
+    )
+}
+
+/// `auth reset`: every sign-in in the vault and its key, whichever `--config`
+/// they are of, for a key that is lost or damaged. Asks on a terminal and
+/// needs `--force` otherwise (exit 6), decided before the vault is opened.
+pub fn reset(
+    force: bool,
+    interactive: bool,
+    config: &ConfigStore,
+    env: &Env,
+    json: bool,
+    quiet: bool,
+) -> Result<(), CliError> {
+    let what = "remove every --config's Salve sign-ins and the vault's key";
+    pk_cli_core::confirm::require_confirmable(force, interactive, what)?;
+    let store = (env.sessions)()?;
+    if !force {
+        pk_cli_core::confirm::confirm(force, &reset_question(&store, || configured(config)))?;
+    }
+    let removed = store.clear()?;
     if json {
         output::json(&json!({ "schema": "auth-reset/v1", "sessions_removed": removed }));
     } else if !quiet {
@@ -911,7 +1110,10 @@ mod tests {
 
     #[test]
     fn the_key_needs_a_clinic() {
-        let p = ProfileName::parse("adult1").unwrap();
+        let profiles: Profiles = serde_json::from_str(r#"{"adult1":{}}"#).unwrap();
+        let p = profiles
+            .stored(&pk_cli_config::profile::ProfileName::parse("adult1").unwrap())
+            .unwrap();
         assert_eq!(LoginSettings::default().key(&p), None);
         let s = LoginSettings {
             clinic_id: Some("abc/123 x".into()),
@@ -925,5 +1127,44 @@ mod tests {
         let e = storage_expression();
         assert!(e.contains(&format!("CognitoIdentityServiceProvider.{CLIENT_ID}.")));
         assert!(e.contains("LastAuthUser") && e.contains("refreshToken"));
+    }
+
+    /// Counting the other configs' entries asks the person nothing: with a
+    /// keychain that would show a dialog, the question leaves the number out.
+    #[test]
+    fn a_resets_question_raises_no_keychain_dialog() {
+        use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault};
+        use pk_cli_secrets::QuietRead;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+
+        /// A keychain whose item opens only through a dialog, as after an
+        /// upgrade: each `get` is one.
+        struct Asks(MemoryKeys, AtomicUsize);
+        impl KeyStore for Asks {
+            fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
+                self.1.fetch_add(1, SeqCst);
+                self.0.get(account)
+            }
+            fn set(&self, account: &str, value: &Secret) -> Result<(), CliError> {
+                self.0.set(account, value)
+            }
+            fn delete(&self, account: &str) -> Result<bool, CliError> {
+                self.0.delete(account)
+            }
+            fn get_quiet(&self, _: &str) -> Result<QuietRead, CliError> {
+                Ok(QuietRead::NeedsPerson)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("salve-auth-quiet-{}", std::process::id()));
+        let keys = Arc::new(Asks(MemoryKeys::new(), AtomicUsize::new(0)));
+        let vault = || Vault::new(keys.clone(), dir.join("vault"));
+        vault().put("adult9/one/adult9", &Secret::new("{}")).unwrap();
+        keys.1.store(0, SeqCst);
+        let asked = reset_question(&SessionStore::with_vault(vault()), || Ok(Profiles::default()));
+        assert!(!asked.contains("of them"), "{asked}");
+        assert_eq!(keys.1.load(SeqCst), 0, "a dialog");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

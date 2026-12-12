@@ -25,7 +25,7 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   under `~/.config/salve/vault/`, with one key in the keychain (service
   `piekstra.salve`, account `vault-key`).
 - Keeps one Chrome profile per salve profile for `auth login --browser`:
-  `~/Library/Application Support/piekstra.salve/browser-profile-<profile>`
+  `~/Library/Application Support/piekstra.salve/browser-profile-<storage name>`
   (under `$XDG_DATA_HOME` on Linux), owner-only (`0700`). It holds Salve's
   site storage, including its tokens. `--fresh-profile` signs in without it.
 - Writes only where asked: `documents download` (owner-only `0600` files,
@@ -35,12 +35,28 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   revokes the sign-in (a failure of either is a warning; the sign-in is
   removed anyway), then removes it, any sign-in
   waiting on a code, and the Chrome profile. `auth login --overwrite` ends
-  the sign-in it replaces at Salve the same way. `profiles remove <NAME>`
-  removes the same without contacting Salve, so the sign-in and its device
-  stay at Salve until the refresh token lapses; run `auth logout` first to
-  end them. `auth reset` removes every sign-in and the vault key the same
-  way, without contacting Salve. Revocation signs out this sign-in only, not the patient's
-  phone.
+  the sign-in it replaces at Salve the same way, and a sign-in that cannot
+  be stored is ended there too. With Chrome open on the profile the sign-in
+  is gone and the Chrome profile stays, and the command is an error.
+- `profiles remove <NAME>` removes the Chrome profile first, then ends the
+  sign-in at Salve as `auth logout` does, then deletes it, any sign-in
+  waiting on a code, and the profile from the config. With Chrome open on
+  it, it refuses and removes nothing. `profiles leftovers` lists what is
+  kept under a storage name that no profile in the config has, and
+  `--remove` removes it in the same order after asking.
+- With the vault's key lost, `auth logout` and `profiles remove` still
+  delete the entries; a warning says that Salve was not told. With the
+  keychain out of reach they change nothing (exit 5).
+- `auth reset` removes every sign-in and the vault key without contacting
+  Salve, so each sign-in and its device stay at Salve until the refresh
+  token lapses. Every `--config` shares the vault, so this covers the
+  profiles of all of them.
+- Revocation signs out this sign-in only, not the patient's phone.
+- Every command that uses a sign-in must name its profile with `--profile`.
+  No variable, setting or default stands in for it.
+- A sign-in, a renewal and each removal hold one lock file
+  (`~/.config/salve/token-refresh.lock`) while they change what is stored,
+  and a renewal stores nothing for a profile that was removed meanwhile.
 - The config file holds the profile names and each one's clinic and label.
 
 ## What salve never does
