@@ -36,6 +36,8 @@ const STRANGER_VAR: &str = "SALVE_E2E_STRANGER_SIGN_IN";
 
 /// How long a command here waits for the keychain.
 const KEY_WAIT: Duration = Duration::from_millis(400);
+/// And for the refresh lock.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 static LOCK: Mutex<()> = Mutex::new(());
 static N: AtomicUsize = AtomicUsize::new(0);
@@ -184,11 +186,7 @@ fn outcome_in(dir: &Path, keys: Arc<dyn KeyStore>, stub: &str, args: &[&str]) ->
     full.extend_from_slice(args);
     let cli = Cli::try_parse_from(&full).unwrap_or_else(|e| panic!("{full:?}: {e}"));
     let vault_dir = dir.join("vault");
-    let open = move || {
-        Ok(SessionStore::with_vault(
-            Vault::new(keys.clone(), &vault_dir).bound_key_reads(KEY_WAIT),
-        ))
-    };
+    let open = move || Ok(open_in(&vault_dir, keys.clone()));
     let env = Env {
         sessions: &open,
         hermetic: true,
@@ -197,6 +195,13 @@ fn outcome_in(dir: &Path, keys: Arc<dyn KeyStore>, stub: &str, args: &[&str]) ->
         lock_dir: Some(dir.to_path_buf()),
     };
     app::run(&cli, &env)
+}
+
+/// The sign-ins in `vault_dir`, with short waits.
+fn open_in(vault_dir: &Path, keys: Arc<dyn KeyStore>) -> SessionStore {
+    let mut store = SessionStore::with_vault(Vault::new(keys, vault_dir).bound_key_reads(KEY_WAIT));
+    store.lock = store.lock.wait_at_most(LOCK_WAIT);
+    store
 }
 
 fn name(profile: &str) -> ProfileName {
@@ -1207,7 +1212,8 @@ fn a_sign_in_that_does_not_store_leaves_the_one_before() {
 
     let again = [&login("adult1")[..], &["--overwrite"]].concat();
     // Nothing can be written where the new entry goes.
-    std::fs::create_dir(&file).unwrap();
+    let at = file.clone();
+    h.stub.meanwhile(ACCOUNT, move || std::fs::create_dir(at).unwrap());
     assert_eq!(h.run(&again), 1);
     std::fs::remove_dir(&file).unwrap();
     assert_eq!(h.ended(), (2, 1, 1));
@@ -1360,8 +1366,11 @@ fn a_keychain_that_refuses_stops_a_removal_with_nothing_changed() {
     let left = h.stored("adult2").storage().to_string();
     let gone = |c: &mut Config| Ok(c.profiles.remove(&name("adult2")));
     assert!(h.config_store().update(gone).unwrap());
-    let commands: [Vec<&str>; 4] = [
+    // adult3 has none, beside adult1's: it could not be stored either.
+    assert_eq!(h.run(&["profiles", "add", "adult3"]), 0);
+    let commands: [Vec<&str>; 5] = [
         [&login("adult1")[..], &["--overwrite"]].concat(),
+        login("adult3").to_vec(),
         vec!["auth", "logout", "--profile", "adult1"],
         vec!["profiles", "remove", "adult1", "--force"],
         vec!["profiles", "leftovers", "--remove", &left, "--force"],
@@ -1393,7 +1402,7 @@ fn a_keychain_that_refuses_stops_a_removal_with_nothing_changed() {
         }
     }
     h.keys.reconnect();
-    for command in &commands[2..] {
+    for command in &commands[3..] {
         assert_eq!(h.run(command), 0, "{command:?}");
     }
     assert_eq!(h.ended(), (2, 2, 2));
@@ -1608,5 +1617,66 @@ fn a_sign_in_is_ended_while_it_is_still_stored() {
         assert_eq!(h.run(command), 0);
         assert_eq!(stored.try_recv(), Ok(true), "{command:?}");
         assert!(h.entries().is_empty());
+    }
+}
+
+/// With the vault's key lost nothing can be stored: a sign-in stops before it
+/// sends anything, for a profile that has none beside another's too. Each
+/// command that needs the key names `auth reset`.
+#[test]
+fn a_lost_key_stops_a_sign_in_and_names_the_way_out() {
+    let h = H::new(Scenario {
+        no_mfa: true,
+        ..Scenario::default()
+    });
+    for profile in ["adult1", "adult3"] {
+        assert_eq!(h.run(&["profiles", "add", profile]), 0);
+    }
+    assert_eq!(h.run(&login("adult1")), 0);
+    h.keys.forget();
+    let before = (h.entries(), h.stub.log().len());
+    for command in [
+        &login("adult1")[..],
+        &login("adult3"),
+        &["profiles", "leftovers"],
+        &["profiles", "leftovers", "--remove", "adult9", "--force"],
+    ] {
+        let e = h.outcome(command).unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{command:?}: {e}");
+        assert!(e.remedy().unwrap().starts_with("salve auth reset"), "{command:?}: {e}");
+        assert_eq!((h.entries(), h.stub.log().len()), before, "{command:?}");
+    }
+}
+
+/// The refresh lock is not had in time, and another sign-in was stored while
+/// the first was being ended. The delete has gone through all the same, so both
+/// are ended before the error, which says to run it again. That finishes it.
+#[test]
+fn a_removal_without_the_lock_ends_what_it_deleted() {
+    for command in [
+        &["auth", "logout", "--profile", "adult1"][..],
+        &["profiles", "remove", "adult1", "--force"],
+    ] {
+        let h = H::new(Scenario {
+            no_mfa: true,
+            ..Scenario::default()
+        });
+        for profile in ["spare", "adult1"] {
+            assert_eq!(h.run(&["profiles", "add", profile]), 0);
+            assert_eq!(h.run(&login(profile)), 0);
+        }
+        let (store, spare, key) = (h.store(), h.key("spare"), h.key("adult1"));
+        let second = store.get(&spare).unwrap().unwrap();
+        store.delete(&spare).unwrap();
+        h.stub
+            .meanwhile("cognito RevokeToken:", move || store.put(&key, &second).unwrap());
+        let held = h.store().lock.hold(|| Ok(h.outcome(command)));
+        let e = held.unwrap().unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{command:?}: {e}");
+        assert!(h.entries().is_empty(), "{command:?}");
+        assert_eq!(h.ended(), (2, 2, 2), "{command:?}");
+        assert!(!h.stub.holds_sign_in(), "{command:?}");
+        assert_eq!(h.profiles().names().count(), 2, "{command:?}");
+        assert_eq!(h.run(command), 0, "{command:?}");
     }
 }

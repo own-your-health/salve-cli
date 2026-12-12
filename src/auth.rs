@@ -225,6 +225,9 @@ pub fn login(
     let store = (env.sessions)()?;
     let kept_as = stored.key(signed_in);
     one_label(&store, stored, signed_in, &label)?;
+    // Without the key nothing can be stored, for a profile that has no sign-in
+    // yet either.
+    store.check_key()?;
     // Before anything is read or sent, so no sign-in is spent on one that
     // would not be stored. A `--code` finishes a sign-in that already
     // passed this check.
@@ -233,8 +236,6 @@ pub fn login(
             let previous = match store.held(key)? {
                 Held::Nothing => None,
                 Held::Session(session) => Some(session),
-                // Nothing can be stored either until `auth reset`.
-                Held::Lost(e) if e.reason() == Some(KEY_UNUSABLE) => return Err(e),
                 Held::Lost(_) => None,
             };
             if previous.is_some() && !cmd.overwrite {
@@ -946,6 +947,8 @@ struct Removal {
     /// An entry went that can never be read.
     lost: Cell<bool>,
     any: Cell<bool>,
+    /// A delete went through, whether or not there was anything.
+    deleted: Cell<bool>,
 }
 
 impl Removal {
@@ -992,6 +995,7 @@ impl Removal {
                 self.lost.set(true);
             }
         }
+        self.deleted.set(true);
         self.any.set(self.any.get() || gone);
         Ok(gone)
     }
@@ -1024,14 +1028,20 @@ fn forget_login(
         removal.end_first(&store.held(&key)?);
     }
     let gone = store.lock.forget(|| removal.take(&store, profile, config));
-    let removed = removal.any.get();
-    // Whatever was taken is ended, also when the removal then failed.
+    let (removed, deleted) = (removal.any.get(), removal.deleted.get());
+    // Whatever was taken is ended, also when the removal then failed. It can
+    // have gone with only the lock not had: then the browser profile goes too,
+    // before the error says what to do about a renewal in flight.
     let ended = removal.end_taken();
-    gone?;
+    if !deleted {
+        gone?;
+        return Err(CliError::Other("the stored sign-in was not deleted".into()));
+    }
     let browser = match env.hermetic {
         true => None,
         false => Some(forget_browser(env, profile.storage())?),
     };
+    gone?;
     Ok(LoggedOut {
         session_removed: removed,
         revoked: ended.revoked,

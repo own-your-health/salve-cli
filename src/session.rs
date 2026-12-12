@@ -278,6 +278,14 @@ impl SessionStore {
         SessionStore { vault, lock }
     }
 
+    /// Read the vault's key, if the vault has any entry, whoever's: nothing can
+    /// be stored without it. So a keychain that refuses or does not answer, or a
+    /// lost key, stops a sign-in before it starts. With nothing stored it reads
+    /// nothing.
+    pub fn check_key(&self) -> Result<(), CliError> {
+        self.vault.names().map(drop).map_err(lost_key)
+    }
+
     /// What is stored under `key`. An entry that can never be read is
     /// [`Held::Lost`], which names the command that removes it and quotes
     /// nothing of it. A keychain that refused, did not answer or is out of
@@ -343,13 +351,13 @@ impl SessionStore {
     /// The vault's part of `profiles leftovers`. [`PENDING`] is in the
     /// host's `reserved_names`.
     pub fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
-        vault_leftovers(&self.vault, args, &[], found)
+        vault_leftovers(&self.vault, args, &[], found).map_err(lost_key)
     }
 
     /// The sessions under a storage name that no profile has, to end at
     /// Salve; `None` for one that does not read.
     pub fn left_under(&self, storage: &StorageName) -> Result<Vec<Option<Session>>, CliError> {
-        let names = self.vault.names()?;
+        let names = self.vault.names().map_err(lost_key)?;
         let prefix = storage.entry("");
         let read = |name: &String| match self.vault.get(name) {
             Ok(raw) => Ok(raw.and_then(|raw| Session::from_entry(serde_json::from_str(raw.expose()).ok()?))),
@@ -430,6 +438,13 @@ fn remedied(e: CliError, profile: &ProfileName) -> CliError {
         Some(vault::REMEDY_DELETE_ENTRY) => e
             .with_remedy(format!("{BIN} auth logout --profile {profile}, then sign in again"))
             .because(Reason::CredentialUnreadable),
+        _ => lost_key(e),
+    }
+}
+
+/// The error of a lost key, naming salve's own way out.
+fn lost_key(e: CliError) -> CliError {
+    match e.remedy() {
         Some(vault::REMEDY_CLEAR) => e.with_remedy(format!(
             "{BIN} auth reset removes every sign-in and the key, for every --config; then sign in again"
         )),
