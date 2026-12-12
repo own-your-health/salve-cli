@@ -927,22 +927,53 @@ pub fn logout(
     Ok(())
 }
 
-/// What a removal took out of the vault, to end at Salve once the refresh lock
-/// is released.
+/// A removal of a profile's sign-in, ended at Salve with nothing left live.
+///
+/// The one read first is ended while it is still stored, so a removal that is
+/// interrupted can be run again ([`end_first`](Self::end_first)). What the
+/// vault has once the refresh lock is held is taken
+/// ([`take`](Self::take)): a renewal or another sign-in may have finished
+/// since. Whatever of that was not ended yet is, once the lock is released
+/// ([`end_taken`](Self::end_taken)).
 #[derive(Default)]
-struct Taken {
-    sessions: RefCell<Vec<Session>>,
+struct Removal {
+    taken: RefCell<Vec<Session>>,
+    /// The refresh tokens ended. A renewal keeps the refresh token and the
+    /// device, so it is the same sign-in, and ending it twice would report a
+    /// failure.
+    ended: RefCell<Vec<Secret>>,
+    result: RefCell<Ended>,
     /// An entry went that can never be read.
     lost: Cell<bool>,
     any: Cell<bool>,
 }
 
-impl Taken {
-    /// Delete the profile's sign-in and keep it here, with the lock held, and
-    /// any waiting on its code. It is the one the profile has now, not one
-    /// read before: a renewal or another sign-in may have finished since.
-    /// Runs twice when another process held the lock, and then takes what
-    /// that one stored too.
+impl Removal {
+    fn end(&self, s: &Session) {
+        let mut ended = self.ended.borrow_mut();
+        if ended.iter().any(|r| r.expose() == s.refresh_token.expose()) {
+            return;
+        }
+        ended.push(Secret::new(s.refresh_token.expose()));
+        let all = |sum: Option<bool>, one: Option<bool>| match (sum, one) {
+            (Some(a), Some(b)) => Some(a && b),
+            (a, b) => a.or(b),
+        };
+        let one = end_at_salve(s, s.whole(), "this sign-in");
+        let mut sum = self.result.borrow_mut();
+        sum.device_forgotten = all(sum.device_forgotten, one.device_forgotten);
+        sum.revoked = all(sum.revoked, one.revoked);
+    }
+
+    fn end_first(&self, held: &Held) {
+        if let Held::Session(s) = held {
+            self.end(s);
+        }
+    }
+
+    /// Delete the profile's sign-in, with the lock held, and any waiting on
+    /// its code. Runs twice when another process held the lock, and then takes
+    /// what that one stored too.
     fn take(&self, store: &SessionStore, profile: &StoredProfile, config: &ConfigStore) -> Result<bool, CliError> {
         let profiles = configured(config)?;
         let settings = match profiles.holder(profile) {
@@ -955,7 +986,7 @@ impl Taken {
         let gone = store.forget(profile, key.as_ref())?;
         match held {
             None | Some(Held::Nothing) => {}
-            Some(Held::Session(session)) => self.sessions.borrow_mut().push(*session),
+            Some(Held::Session(session)) => self.taken.borrow_mut().push(*session),
             Some(Held::Lost(e)) => {
                 eprintln!("warning: Salve was not told to end this sign-in: {}", e.message());
                 self.lost.set(true);
@@ -965,19 +996,12 @@ impl Taken {
         Ok(gone)
     }
 
-    /// End each sign-in at Salve, best effort. Two can be one sign-in, renewed
-    /// in between.
-    fn end(&self) -> Ended {
-        let all = |sum: Option<bool>, one: Option<bool>| match (sum, one) {
-            (Some(a), Some(b)) => Some(a && b),
-            (a, b) => a.or(b),
-        };
-        let mut ended = Ended::default();
-        for s in self.sessions.take() {
-            let one = end_at_salve(&s, s.whole(), "this sign-in");
-            ended.device_forgotten = all(ended.device_forgotten, one.device_forgotten);
-            ended.revoked = all(ended.revoked, one.revoked);
+    /// The newest first: its access token is the one most likely to work.
+    fn end_taken(self) -> Ended {
+        for s in self.taken.take().iter().rev() {
+            self.end(s);
         }
+        let mut ended = self.result.take();
         if self.lost.get() {
             ended.revoked = Some(false);
         }
@@ -985,11 +1009,9 @@ impl Taken {
     }
 }
 
-/// What a login keeps, removed: the sign-in, which is then ended at Salve (a
-/// failure to reach it, or to read the sign-in, does not stop the removal),
-/// any sign-in waiting on a code, then the browser profile, which a hermetic
-/// run leaves alone. The sign-in is read once before, so that a keychain
-/// dialog is not waited for with the lock held.
+/// What a login keeps, removed: the sign-in, ended at Salve (a failure to reach
+/// it, or to read the sign-in, does not stop the removal), any sign-in waiting
+/// on a code, then the browser profile, which a hermetic run leaves alone.
 fn forget_login(
     profile: &StoredProfile,
     settings: &LoginSettings,
@@ -997,20 +1019,21 @@ fn forget_login(
     env: &Env,
 ) -> Result<LoggedOut, CliError> {
     let store = (env.sessions)()?;
+    let removal = Removal::default();
     if let Some(key) = settings.key(profile) {
-        store.held(&key)?;
+        removal.end_first(&store.held(&key)?);
     }
-    let taken = Taken::default();
-    let gone = store.lock.forget(|| taken.take(&store, profile, config));
+    let gone = store.lock.forget(|| removal.take(&store, profile, config));
+    let removed = removal.any.get();
     // Whatever was taken is ended, also when the removal then failed.
-    let ended = taken.end();
+    let ended = removal.end_taken();
     gone?;
     let browser = match env.hermetic {
         true => None,
         false => Some(forget_browser(env, profile.storage())?),
     };
     Ok(LoggedOut {
-        session_removed: taken.any.get(),
+        session_removed: removed,
         revoked: ended.revoked,
         device_forgotten: ended.device_forgotten,
         browser_profile_removed: browser,
@@ -1027,11 +1050,11 @@ fn forget_browser(env: &Env, storage: &StorageName) -> Result<bool, BrowserError
 
 // -------------------------------------------------------------- profiles
 
-/// `profiles remove`: the browser profile, the sign-in and the config entry, in
-/// that order; the sign-in is then ended at Salve, as `auth logout` does. It
-/// is read once before anything goes, so a keychain that refuses or does not
-/// answer leaves the profile whole; with the key lost it goes without Salve
-/// being told.
+/// `profiles remove`: the browser profile, the sign-in, ended at Salve as `auth
+/// logout` does, and the config entry, in that order. The sign-in is read
+/// before anything goes, so a keychain that refuses or does not answer leaves
+/// the profile whole, and so does a Chrome open on the browser profile. With
+/// the key lost the sign-in goes without Salve being told.
 pub fn remove_login(
     gone: &StoredProfile,
     config: &ConfigStore,
@@ -1041,13 +1064,15 @@ pub fn remove_login(
     let store = (env.sessions)()?;
     let profiles = configured(config)?;
     let settings: LoginSettings = profiles.settings(&profiles.holder(gone)?)?;
-    if let Some(key) = settings.key(gone) {
-        store.held(&key)?;
+    let held = settings.key(gone).map(|key| store.held(&key)).transpose()?;
+    forget_browser(env, gone.storage())?;
+    let removal = Removal::default();
+    if let Some(held) = &held {
+        removal.end_first(held);
     }
-    let taken = Taken::default();
-    let take = || taken.take(&store, gone, config);
+    let take = || removal.take(&store, gone, config);
     let removed = remove_with_browser(&store.lock, gone, |s| forget_browser(env, s), take, drop_entry);
-    taken.end();
+    removal.end_taken();
     removed.map(drop)
 }
 

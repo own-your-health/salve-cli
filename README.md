@@ -124,10 +124,12 @@ it is exit 2).
 | `profiles leftovers` / `--remove` | `profile-leftovers/v1` / `profile-leftover-removed/v1` |
 | `info` | `cli-info/v1`: profiles `health-records/v1` and `documents/v1`, capability `login-profiles` |
 
-Exit codes: 0 ok, 2 usage (including a GraphQL document with a mutation in
-it), 3 not signed in, a refused password or code, or a sign-in Salve no
-longer takes, 4 not found (a document id Salve does not list), 5 Salve's
-answer could not be read or it failed, 6 a destructive command (`auth
+Exit codes: 0 ok, 1 other errors (a denied keychain read among them), 2 usage (including a GraphQL document with a mutation in
+it), 3 not signed in, a refused password or code, a sign-in Salve no
+longer takes, a keychain that refused or did not answer, or a profile signed
+in to another account while the command ran (reason `sign_in_changed`: check
+which account it holds, then run the command again), 4 not found (a document id Salve does not list), 5 Salve's
+answer could not be read or it failed, or the keychain is out of reach, 6 a destructive command (`auth
 reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without
 `--force`.
 

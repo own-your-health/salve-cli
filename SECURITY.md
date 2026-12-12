@@ -31,15 +31,16 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
 - Writes only where asked: `documents download` (owner-only `0600` files,
   never replacing one without `--overwrite`, each checked against what its
   type says it is) and `records export -o` (the stub on this machine only).
-- `auth logout --profile <NAME>` removes the sign-in and any sign-in waiting on
-  a code, then has Salve forget its device and revokes it (a failure of either
-  is a warning), then removes the Chrome profile. `auth login --overwrite` ends
+- `auth logout --profile <NAME>` has Salve forget the sign-in's device and
+  revokes it (a failure of either is a warning), then removes it and any
+  sign-in waiting on a code, then the Chrome profile. One that another salve
+  stored meanwhile is removed and ended too. Interrupted, it can be run
+  again. `auth login --overwrite` ends
   the sign-in it replaces at Salve the same way, and a sign-in that cannot
   be stored is ended there too. With Chrome open on the profile the sign-in
   is gone and the Chrome profile stays, and the command is an error.
-- `profiles remove <NAME>` removes the Chrome profile first, then the sign-in,
-  any sign-in waiting on a code, and the profile from the config, and then
-  ends the sign-in at Salve as `auth logout` does. With Chrome open on
+- `profiles remove <NAME>` removes the Chrome profile first, then does with the
+  sign-in as `auth logout` does, then removes the profile from the config. With Chrome open on
   it, it refuses and removes nothing. `profiles leftovers` lists what is
   kept under a storage name that no profile in the config has, and
   `--remove` ends it at Salve and deletes it after asking.

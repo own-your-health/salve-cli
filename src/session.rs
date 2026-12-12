@@ -398,8 +398,10 @@ impl ParkingSlot for VaultSlot<'_> {
         match self.vault.get(&self.name) {
             Ok(None) => Ok(None),
             Ok(Some(raw)) => Ok(serde_json::from_str(raw.expose()).ok()),
-            // A parked sign-in that cannot be read is no sign-in waiting.
-            Err(e) if e.reason() == Some(Reason::CredentialUnreadable) => Ok(None),
+            // Only a damaged one is no sign-in waiting. A keychain that refused
+            // or did not answer is an error: it waits still, and the same
+            // command finishes it.
+            Err(e) if e.remedy() == Some(vault::REMEDY_DELETE_ENTRY) => Ok(None),
             Err(e) => Err(e),
         }
     }

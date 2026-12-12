@@ -1060,8 +1060,8 @@ fn a_profile_keeps_its_sign_in_through_a_rename_and_no_later_one_finds_it() {
     assert_eq!(h.run(&["documents", "list", "--profile", "adult1"]), 0);
 }
 
-/// `profiles remove` ends the sign-in at Salve, as `auth logout` does, once it
-/// is out of the vault; another profile's stays.
+/// `profiles remove` ends the sign-in at Salve, as `auth logout` does, while
+/// it is still stored; another profile's stays.
 #[test]
 fn a_removal_ends_the_sign_in_at_salve() {
     let h = H::new(Scenario {
@@ -1080,7 +1080,7 @@ fn a_removal_ends_the_sign_in_at_salve() {
     });
     assert_eq!(h.run(&["profiles", "remove", "adult1", "--force"]), 0);
     assert_eq!(h.ended(), (2, 1, 1));
-    assert_eq!(left.try_recv(), Ok(1), "told once the entry is gone");
+    assert_eq!(left.try_recv(), Ok(2), "ended while it is stored");
     let after = h.entries();
     assert_eq!(after.len(), 1);
     assert!(before.contains(&after[0]));
@@ -1482,14 +1482,15 @@ fn a_run_never_goes_on_with_another_patients_sign_in() {
     }
 }
 
-/// A sign-in or renewal that stores while a sign-out or a removal waits for
-/// the refresh lock is taken and ended too, under whatever label.
+/// A sign-in that is stored while a sign-out or a removal waits for the refresh
+/// lock is taken and ended too, under whatever label. A renewal of the sign-in
+/// ended first is taken and not ended again: Salve would refuse it, and the
+/// device would be reported as still listed.
 #[test]
 fn a_sign_out_takes_a_sign_in_stored_while_it_waits() {
-    for command in [
-        &["auth", "logout", "--profile", "adult1"][..],
-        &["profiles", "remove", "adult1", "--force"],
-    ] {
+    let logout = &["--json", "auth", "logout", "--profile", "adult1"][..];
+    let remove = &["profiles", "remove", "adult1", "--force"][..];
+    for (command, renewal) in [(logout, false), (logout, true), (remove, false), (remove, true)] {
         let h = H::new(Scenario {
             no_mfa: true,
             ..Scenario::default()
@@ -1502,7 +1503,14 @@ fn a_sign_out_takes_a_sign_in_stored_while_it_waits() {
         assert_eq!(h.run(&login("adult1")), 0);
         let (store, key) = (h.store(), h.key("adult1"));
         let mut other = h.key("adult1");
-        other.patient = "kid2".into();
+        let mut stored = second;
+        if renewal {
+            let first = store.get(&key).unwrap().unwrap();
+            stored.refresh_token = first.refresh_token;
+            stored.access_token = first.access_token;
+        } else {
+            other.patient = "kid2".into();
+        }
         let code = std::thread::scope(|s| {
             let held = store.lock.hold(|| {
                 let (dir, keys, stub) = (h.dir.clone(), h.keys.clone(), h.stub.origin());
@@ -1515,28 +1523,32 @@ fn a_sign_out_takes_a_sign_in_stored_while_it_waits() {
                 // What a sign-in that waited for this lock before it stores.
                 h.config_store().update(|c: &mut Config| {
                     let mut now: LoginSettings = c.profiles.settings(&name("adult1"))?;
-                    now.label = Some("kid2".into());
+                    now.label = Some(other.patient.clone());
                     c.profiles.set_settings(&name("adult1"), &now)
                 })?;
-                store.put(&other, &second)?;
+                store.put(&other, &stored)?;
                 Ok(ending)
             });
             held.unwrap().join().unwrap()
         });
         assert_eq!(code, 0, "{command:?}");
         assert!(h.entries().is_empty());
-        assert_eq!(h.ended(), (2, 2, 2));
-        assert!(!h.stub.holds_sign_in(), "{command:?}");
+        // The spare sign-in was never this profile's when a renewal is stored.
+        let ended = if renewal { 1 } else { 2 };
+        assert_eq!(h.ended(), (2, ended, ended), "{command:?}");
+        assert_eq!(h.count("cognito ForgetDevice:"), ended, "{command:?}");
+        assert_eq!(h.stub.holds_sign_in(), renewal, "{command:?}");
     }
 }
 
-/// A sign-in that finishes while Salve is told of a sign-out: nothing is live
-/// at Salve that is not stored. After a removal the profile is gone.
+/// A sign-in that finishes while a sign-out, or a removal, ends the one before:
+/// it is taken with the lock held and ended too, so nothing is live at Salve
+/// that is not stored.
 #[test]
-fn a_sign_in_during_a_revoke_is_not_dropped() {
-    for (command, kept) in [
-        (&["auth", "logout", "--profile", "adult1"][..], 1),
-        (&["profiles", "remove", "adult1", "--force"], 0),
+fn a_sign_in_stored_during_a_revoke_is_ended_too() {
+    for command in [
+        &["auth", "logout", "--profile", "adult1"][..],
+        &["profiles", "remove", "adult1", "--force"],
     ] {
         let h = H::new(Scenario {
             no_mfa: true,
@@ -1544,15 +1556,57 @@ fn a_sign_in_during_a_revoke_is_not_dropped() {
         });
         assert_eq!(h.run(&["profiles", "add", "adult1"]), 0);
         assert_eq!(h.run(&login("adult1")), 0);
-        let sign_in = h.meanwhile("cognito RevokeToken:", &login("adult1"));
+        let again = [&login("adult1")[..], &["--overwrite"]].concat();
+        let sign_in = h.meanwhile("cognito RevokeToken:", &again);
         assert_eq!(h.run(command), 0);
-        // A removed profile is not configured, which is exit 2.
-        let code = if kept == 1 { 0 } else { 2 };
-        assert_eq!(sign_in.try_recv(), Ok(code), "{command:?}");
-        assert_eq!(h.entries().len(), kept, "{command:?}");
-        assert_eq!(h.stub.holds_sign_in(), kept == 1);
-        if kept == 1 {
-            assert_eq!(h.run(&["documents", "list", "--profile", "adult1"]), 0);
-        }
+        assert_eq!(sign_in.try_recv(), Ok(0), "{command:?}");
+        assert!(h.entries().is_empty(), "{command:?}");
+        assert!(!h.stub.holds_sign_in(), "{command:?}");
+    }
+}
+
+/// `--code` with a keychain that refuses: the sign-in waits still, and the
+/// same command finishes it. Nothing is sent, so no other code is texted.
+#[test]
+fn a_code_waits_for_a_keychain_that_refuses() {
+    let h = H::new(Scenario::default());
+    assert_eq!(h.run(&["profiles", "add", "adult1"]), 0);
+    assert_eq!(h.run(&login("adult1")), 3);
+    let code = ["auth", "login", "--profile", "adult1", "--code", CODE];
+    let before = (h.entries(), h.stub.log().len());
+    let denied = || CliError::Keychain("reading credential: not allowed".into());
+    let refused = || CliError::Auth("the keychain refused the read".into()).because(Reason::CredentialUnreadable);
+    for (exit, denial) in [(1, Some(denied as fn() -> CliError)), (3, Some(refused)), (3, None)] {
+        let keys = Arc::new(Refuses {
+            keys: h.keys.clone(),
+            denial,
+        });
+        let e = outcome_in(&h.dir, keys, &h.stub.origin(), &code).unwrap_err();
+        assert_eq!(e.exit_code(), exit, "{e}");
+        assert!(e.message().contains("keychain") || exit == 1, "{e}");
+        assert_eq!((h.entries(), h.stub.log().len()), before);
+    }
+    assert_eq!(h.run(&code), 0);
+    assert_eq!(h.stub.codes_sent(), 1);
+}
+
+/// A removal that is interrupted once the sign-in is ended and not yet deleted
+/// can be run again: the sign-in is still there to find.
+#[test]
+fn a_sign_in_is_ended_while_it_is_still_stored() {
+    for command in [
+        &["auth", "logout", "--profile", "adult1"][..],
+        &["profiles", "remove", "adult1", "--force"],
+    ] {
+        let h = H::new(Scenario::default());
+        h.signed_in("adult1");
+        let (tell, stored) = mpsc::channel();
+        let (store, key) = (h.store(), h.key("adult1"));
+        h.stub.meanwhile("cognito ForgetDevice:", move || {
+            let _ = tell.send(store.contains(&key).unwrap());
+        });
+        assert_eq!(h.run(command), 0);
+        assert_eq!(stored.try_recv(), Ok(true), "{command:?}");
+        assert!(h.entries().is_empty());
     }
 }
