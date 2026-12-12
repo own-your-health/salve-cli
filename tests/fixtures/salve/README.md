@@ -24,3 +24,8 @@ The values are dummies:
 
 `tests/no_personal_data.rs` checks the identity fields here against these
 dummies, and every tracked file for personal-data shapes.
+
+`../written-by-v0.1.2.json` is a config, a vault (its files in base64) and
+the vault's key written by salve v0.1.2's own code with dummy values: two
+profiles, one with a label of its own, each with a sign-in, and a sign-in of
+the second waiting on its code. The key was made for this file.

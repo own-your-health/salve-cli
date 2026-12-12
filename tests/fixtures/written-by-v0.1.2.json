@@ -1,0 +1,23 @@
+{
+  "synthetic": "Written by salve v0.1.2's own code (SessionStore::put, VaultSlot::save, ConfigStore::save) with dummy values. vault_key is the keychain item, made for this file.",
+  "config": {
+    "profiles": {
+      "adult1": {
+        "clinic_id": "clinic-0001",
+        "clinic": "Example Fertility",
+        "label": "kid1"
+      },
+      "adult2": {
+        "clinic_id": "clinic-0001",
+        "clinic": "Example Fertility",
+        "label": "adult2"
+      }
+    }
+  },
+  "vault_key": "{\"format\":1,\"key\":\"abababababababababababababababababababababababababababababababab\"}",
+  "vault": {
+    "6174a887e1880f8447d96061470c9969df15e6071559e23dbf8e6eec878ade77.pkv": "UEtWMQl+djRcPSC5nhLoPUCNm02NAlNdUEJrupykTW3zvnOeeEdGRN6QY9OGrdWw9TSHXOvqBuISpHDMIkx4NeIm5rABMrhfRVuMpT4QDMbu5MIF3fGDUDzolpei3fBst+gZuG2te6/sVT0NtLobKT628MXRmVakzpT192qNJ6jpOsr9cKx+IhVDZpAmwsKYpa0xPeCsTiXl+d5p0WTARC9Tigp+3dMdCjIRFqdvDUkivVxtV6b8jwPiMc2HVkZ7aWIpK0mlg6Os5X9ICYhz+6JjC84f11NGiUZnJPNKU+RblnrIVmwmEyrLuUN6ZEP9azh3BpZYxUrpMtNryOD6Y/CprAae1KtEQ4zofwRSP87iH2AjTGBjcPilNhIFM4wMfPHy58RWG65vOAMEu1HmYDjWe5clHl1rQ7QFKkraY57vQriBurCB5Pwbj7OKfGyVlfXf5tnpYUSMaTjrfd4TdW6DuBUSi10tnoulywE4SrLh1lc3O/0LR/IwEIFSF8dU4+IKbidvsfXflxlv0vd5UEJAyK086o0mbP9m4s4kIweHvM06g7dtlqve7wRGgwG7KIVA51KkP4ekY7B7hkHor8TMS6QQ7JL5LR1iHFryJh0FVGmspQEMU2zQBRufIH9RSqqAlX+KuSJgy4q5AVvBGq8PSDaiPuOSwWmckqdYmN7IyA==",
+    "950ee6fdc00b855888610d85574b8ba42a78ed282d71c09e104da80c1cd25f50.pkv": "UEtWMQ6Z/iSQDybLegiSGuiDVHb90OkgsxwZZf9G21eJS+uU+MzXGdYjodsd6jCBe6yeF4zin8pjxTJwZ5+8JVBqy1dI7bfWqh/SbADAWEOCop+6BnHwGAy9wK50ThHvphR1YCH584n1UoKAePyAiFRfD2c18a02zpx43upSikWS11fxcUJxrbevc7UAsi+sZvEXBOPZox5hITKflG2ivCaUlDsT08cRAHnEki6BBb6BT1zRUg8J3ymxWQ3B44tDlfKQokTYIvWz3zbVd/DL7WDcRtSw6Na1fxW3L22fs+g53lbuNdwElzSqKUEQ2f/SGcdgvKAZymG1/RAlqTvNsfe3KBfjo3OIC5UxIKZOiQWPK3zpACTOHkoqVyNFDlZzy5Rfa4oHuVj27VwH/ums+oS7N7W2sBwwPumbkIvr4+NWVcHmW6d8Nl1fcS0neS7Cd27rMDDPzmrKTA34VSk8PkPyJDvxdsfcKrRilCtE8lqKmOMHByc2/s3AFq0BiGhNMuLOzRcNU1HuIrv9zfMomG3GQcVmyXA8yil3C5Nq1P21GhGedDJzpcHzNlPYtvvTDp7C5c2lxX2+OTq6nsKT78ZugZBG5486r9R/gDmxdIwoyEg6VMD8RdU3qr9jysrVunCbWTarLPe9z54BIaW2qgsMiqMluL2E5dlyKD4ErYY=",
+    "1bebe2d2f1986406dbceda63d7618d987ecc03f4181c93b369d513446177f8b1.pkv": "UEtWMXwm90fMdwHJEk30gm5bb+3u0KNchiOxKWNkkUI3VHjORjNi4C7ugt/6/B/mDwLWqOgVx6y7rIPemqTjCF3nD3QIQ2DqiTCXjeVeDuSuQB8QgtMfTspMS1G850GSkWcKjVpc+cOd6hMJ2Diee/hVzxfHN1aZ5f13hGJj"
+  }
+}
