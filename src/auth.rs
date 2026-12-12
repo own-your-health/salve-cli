@@ -223,15 +223,7 @@ pub fn login(
 
     let store = (env.sessions)()?;
     let kept_as = stored.key(signed_in);
-    if let Some(kept) = kept_as.as_ref().filter(|k| k.patient != label) {
-        if store.contains(kept)? {
-            return Err(CliError::Usage(format!(
-                "profile `{profile}` keeps its sign-in as `{}`; `{BIN} auth logout --profile {profile}` first to \
-                 change the label",
-                kept.patient
-            )));
-        }
-    }
+    one_label(&store, stored, signed_in, &label)?;
     // Before anything is read or sent, so no sign-in is spent on one that
     // would not be stored. A `--code` finishes a sign-in that already
     // passed this check.
@@ -414,6 +406,7 @@ fn keep(
         config.update(|cfg: &mut Config| {
             let name = cfg.profiles.holder(signed_in)?;
             let before: LoginSettings = cfg.profiles.settings(&name)?;
+            one_label(store, &before, signed_in, to.label.as_deref().unwrap_or_default())?;
             cfg.profiles.set_settings(&name, to)?;
             Ok(before)
         })
@@ -441,6 +434,20 @@ fn keep(
         replaced,
         old_entry,
     })
+}
+
+/// Refuses a sign-in under `label` when `now`, the profile's settings, name
+/// another label that has a sign-in stored.
+fn one_label(store: &SessionStore, now: &LoginSettings, profile: &StoredProfile, label: &str) -> Result<(), CliError> {
+    let name = profile.name();
+    match now.key(profile).filter(|kept| kept.patient != label) {
+        Some(kept) if store.contains(&kept)? => Err(CliError::Usage(format!(
+            "profile `{name}` keeps its sign-in as `{}`; `{BIN} auth logout --profile {name}` first to change the \
+             label",
+            kept.patient
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// The session the profile has now, if it is there and reads.

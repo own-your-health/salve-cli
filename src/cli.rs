@@ -121,7 +121,9 @@ pub enum AuthCmd {
 #[derive(Args, Debug)]
 pub struct LoginCmd {
     /// The household's own name for the patient (`adult1`), kept in local
-    /// config only. Defaults to the profile's name.
+    /// config only. Defaults to the label of the profile's last sign-in, or
+    /// else the profile's name. A rename keeps the label; to change it, run
+    /// `auth logout` first, then sign in with --label.
     #[arg(long, value_name = "WHO")]
     pub label: Option<String>,
     #[command(flatten)]

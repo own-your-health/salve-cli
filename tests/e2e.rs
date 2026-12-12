@@ -80,21 +80,7 @@ impl H {
     }
 
     fn outcome(&self, args: &[&str]) -> Result<i32, CliError> {
-        let config = self.config().display().to_string();
-        let mut full = vec!["salve", "-q", "--config", &config];
-        full.extend_from_slice(args);
-        let cli = Cli::try_parse_from(&full).unwrap_or_else(|e| panic!("{full:?}: {e}"));
-        let vault_dir = self.dir.join("vault");
-        let keys = self.keys.clone();
-        let open = move || Ok(SessionStore::with_vault(Vault::new(keys.clone(), &vault_dir)));
-        let env = Env {
-            sessions: &open,
-            hermetic: true,
-            prompts: false,
-            stub: Some(self.stub.origin()),
-            lock_dir: Some(self.dir.clone()),
-        };
-        app::run(&cli, &env)
+        outcome_in(&self.dir, &self.keys, &self.stub.origin(), args)
     }
 
     fn store(&self) -> SessionStore {
@@ -171,6 +157,25 @@ impl H {
     fn count(&self, entry: &str) -> usize {
         self.stub.log().iter().filter(|l| l.as_str() == entry).count()
     }
+}
+
+/// One command, with everything under `dir` and Salve at `stub`.
+fn outcome_in(dir: &Path, keys: &Arc<MemoryKeys>, stub: &str, args: &[&str]) -> Result<i32, CliError> {
+    let config = dir.join("config.json").display().to_string();
+    let mut full = vec!["salve", "-q", "--config", &config];
+    full.extend_from_slice(args);
+    let cli = Cli::try_parse_from(&full).unwrap_or_else(|e| panic!("{full:?}: {e}"));
+    let vault_dir = dir.join("vault");
+    let keys = keys.clone();
+    let open = move || Ok(SessionStore::with_vault(Vault::new(keys.clone(), &vault_dir)));
+    let env = Env {
+        sessions: &open,
+        hermetic: true,
+        prompts: false,
+        stub: Some(stub.into()),
+        lock_dir: Some(dir.to_path_buf()),
+    };
+    app::run(&cli, &env)
 }
 
 fn name(profile: &str) -> ProfileName {
@@ -1125,6 +1130,34 @@ fn a_sign_in_stores_only_for_the_profile_it_started_for() {
     assert_eq!(h.run(&login("adult1")), 0);
     assert_eq!(h.settings("home").clinic_id.as_deref(), Some(CLINIC_ID));
     assert_eq!(h.run(&["patients", "list", "--profile", "home"]), 0);
+}
+
+/// Two sign-ins of one profile that overlap. Under different labels the first
+/// to finish is kept, and the other refused and ended at Salve; under one
+/// label the last is kept and the one it replaced ended. Either way a
+/// sign-out leaves nothing in the vault or at Salve.
+#[test]
+fn overlapping_sign_ins_leave_one_entry() {
+    for (label, code) in [("kid1", 2), ("kid2", 0)] {
+        let h = H::new(Scenario {
+            no_mfa: true,
+            ..Scenario::default()
+        });
+        assert_eq!(h.run(&["profiles", "add", "adult1"]), 0);
+        let (dir, keys, stub) = (h.dir.clone(), h.keys.clone(), h.stub.origin());
+        h.stub.meanwhile(ACCOUNT, move || {
+            let other = [&login("adult1")[..], &["--label", "kid2"]].concat();
+            assert_eq!(outcome_in(&dir, &keys, &stub, &other).unwrap(), 0);
+        });
+        let first = [&login("adult1")[..], &["--label", label]].concat();
+        assert_eq!(h.run(&first), code, "{label}");
+        assert_eq!(h.entries().len(), 1);
+        assert_eq!(h.settings("adult1").label.as_deref(), Some("kid2"));
+        assert_eq!(h.ended(), (2, 1, 1));
+        assert_eq!(h.run(&["documents", "list", "--profile", "adult1"]), 0);
+        assert_eq!(h.run(&["auth", "logout", "--profile", "adult1"]), 0);
+        assert!(h.entries().is_empty() && !h.stub.holds_sign_in());
+    }
 }
 
 /// A sign-in that Salve answers and the vault does not take: the profile

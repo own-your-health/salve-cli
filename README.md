@@ -186,8 +186,18 @@ it.
 ## Upgrading from v0.1.x
 
 Nothing to do for sign-ins: the profiles you have keep their names, sign-ins
-and browser profiles. Scripts that set `SALVE_PROFILE` pass `--profile`
-instead.
+and browser profiles. Scripts may need these changes:
+
+- `SALVE_PROFILE` is not read: pass `--profile <NAME>` on each command.
+- `profiles add` of a configured profile is exit 2 (it was 0). A setup step
+  that may run twice checks `profiles list --json` first, and adds only a
+  name that is not in it.
+- `profiles remove` of an unknown profile is exit 2 (it was 4).
+- `profiles add` and `profiles remove` print `profile-change/v1`, with
+  `action` and `name`. `profile-add/v1` and `profile-remove/v1`, with their
+  `profile`, `added`, `session_removed` and `browser_profile_removed`, are
+  gone.
+- `profiles remove` ends the sign-in at Salve, as `auth logout` does.
 
 Going back to v0.1.2 works as long as no profile was added or renamed since
 the upgrade. After that v0.1.2 refuses the config (exit 1, "was written by a

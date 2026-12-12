@@ -79,7 +79,9 @@ keychain item, `vault-key` in `piekstra.salve`, and an encrypted file per
 entry under `~/.config/salve/vault/`). Its name comes from the profile's
 settings (clinic and label), so a sign-in saves those before the session, and
 `auth logout` and `profiles remove` can delete it without the vault's key. A
-sign-in waiting on its code is the entry `pending/<storage name>`, through
+profile has one sign-in at most: one under another label is refused while the
+stored one is there, before it starts and again under the lock, since another
+sign-in of the profile may have finished meanwhile. A sign-in waiting on its code is the entry `pending/<storage name>`, through
 `pk_cli_auth::otp`'s parking slot, for at most `auth::CODE_WINDOW_SECS`;
 `pending` is in `reserved_names`, so no new profile is called that.
 
