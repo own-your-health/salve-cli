@@ -215,14 +215,10 @@ impl Stub {
     }
 
     /// Run `change` while the next request logged as `entry` is being
-    /// answered: what another salve does meanwhile.
+    /// answered: what another salve does meanwhile. It runs on the stub's
+    /// thread, where a failed assertion fails no test: send what it found back.
     pub fn meanwhile(&self, entry: &str, change: impl FnOnce() + Send + 'static) {
         self.state.lock().unwrap().meanwhile = Some((entry.into(), Box::new(change)));
-    }
-
-    /// Whether that request has not come.
-    pub fn waits_meanwhile(&self) -> bool {
-        self.state.lock().unwrap().meanwhile.is_some()
     }
 
     /// Every ID token lapses.

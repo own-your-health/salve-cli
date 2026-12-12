@@ -16,6 +16,7 @@
 
 use pk_cli_auth::otp::{CodeSent, OtpCode, OtpLogin, OtpTransport, ParkingSlot};
 use pk_cli_auth::profile::{browser_signin, remove_with_browser, store_signin};
+use pk_cli_auth::vault::KEY_UNUSABLE;
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_browser::{BrowserError, Capture, HostRule, Launch};
 use pk_cli_config::profile::command::DropEntry;
@@ -25,7 +26,7 @@ use pk_cli_config::ConfigStore;
 use pk_cli_core::{output, CliError, Reason};
 use pk_cli_secrets::{OnePassword, OpRef, Secret};
 use serde_json::{json, Value};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 use crate::app::{configured, Config, Env};
 use crate::cli::{LoginCmd, BIN};
@@ -36,7 +37,7 @@ use crate::model::{self, MeOnly, PatientAndClinic};
 use crate::pull::Reader;
 use crate::queries;
 use crate::salve::{self, Api};
-use crate::session::{self, Key, Leftover, Session, SessionStore, KEYCHAIN_SERVICE_ENV};
+use crate::session::{self, Held, Key, Leftover, Session, SessionStore, KEYCHAIN_SERVICE_ENV};
 
 /// Cognito keeps a sign-in waiting on its code about this long.
 pub const CODE_WINDOW_SECS: u64 = 180;
@@ -229,10 +230,12 @@ pub fn login(
     // passed this check.
     if !matches!(source, Source::Code(_)) {
         if let Some(key) = &kept_as {
-            let previous = match store.get(key) {
-                Ok(found) => found,
-                Err(e) if e.reason() == Some(Reason::CredentialUnreadable) => None,
-                Err(e) => return Err(e),
+            let previous = match store.held(key)? {
+                Held::Nothing => None,
+                Held::Session(session) => Some(session),
+                // Nothing can be stored either until `auth reset`.
+                Held::Lost(e) if e.reason() == Some(KEY_UNUSABLE) => return Err(e),
+                Held::Lost(_) => None,
             };
             if previous.is_some() && !cmd.overwrite {
                 return Err(CliError::Usage(format!(
@@ -364,7 +367,14 @@ pub fn login(
         Ok(kept) => kept,
         Err(e) => {
             if let Some(new) = issued.get() {
-                end_unstored(&cognito, new, stored_now(signed_in, config, &store).as_ref());
+                match stored_now(signed_in, config, &store) {
+                    Ok(kept) => end_unstored(&cognito, new, kept.as_ref()),
+                    // Which of its tokens the stored sign-in shares is unknown.
+                    Err(why) => eprintln!(
+                        "warning: Salve may still hold this sign-in, which salve did not store: {}",
+                        why.message()
+                    ),
+                }
             }
             return Err(e);
         }
@@ -411,9 +421,11 @@ fn keep(
             Ok(before)
         })
     };
+    // Read first: a keychain that refuses stops here, with nothing changed.
+    let held = stored_now(signed_in, config, store)?;
     let before = set(&settings)?;
     let old_key = before.key(signed_in);
-    let replaced = old_key.as_ref().and_then(|k| store.get(k).ok().flatten());
+    let replaced = held;
     if let Err(failed) = store.put(&key, &session) {
         return Err(match set(&before) {
             Ok(_) => failed,
@@ -424,7 +436,7 @@ fn keep(
     let old_entry = match old_key.filter(|k| *k != key) {
         Some(old) => store.delete(&old).map(drop).map_err(|e| {
             e.with_note(
-                "the sign-in is stored; the one for the clinic read before is still in the vault until `auth reset`",
+                "the sign-in is stored; the one for the clinic read before is still in the vault. `profiles remove`, then `profiles leftovers --remove` of its storage name, deletes it",
             )
         }),
         None => Ok(()),
@@ -450,11 +462,26 @@ fn one_label(store: &SessionStore, now: &LoginSettings, profile: &StoredProfile,
     }
 }
 
-/// The session the profile has now, if it is there and reads.
-fn stored_now(profile: &StoredProfile, config: &ConfigStore, store: &SessionStore) -> Option<Session> {
-    let profiles = configured(config).ok()?;
-    let settings: LoginSettings = profiles.settings(&profiles.holder(profile).ok()?).ok()?;
-    store.get(&settings.key(profile)?).ok()?
+/// The session the profile has now: `None` for one that is not there, whose
+/// profile is gone, or that nothing can read again
+/// ([`Held::Lost`]). A keychain that refused or did not answer
+/// is an error.
+fn stored_now(
+    profile: &StoredProfile,
+    config: &ConfigStore,
+    store: &SessionStore,
+) -> Result<Option<Session>, CliError> {
+    let profiles = configured(config)?;
+    let Ok(name) = profiles.holder(profile) else {
+        return Ok(None);
+    };
+    let Some(key) = profiles.settings::<LoginSettings>(&name)?.key(profile) else {
+        return Ok(None);
+    };
+    Ok(match store.held(&key)? {
+        Held::Session(session) => Some(*session),
+        Held::Nothing | Held::Lost(_) => None,
+    })
 }
 
 /// Ends a sign-in salve did not store at Salve: the device it confirmed, then
@@ -770,13 +797,14 @@ pub fn status(
         Some(_) => Some((env.sessions)()?),
     };
     let (stored, session) = match (settings.key(stored_profile), &store) {
-        (Some(key), Some(store)) => match store.get(&key) {
-            Ok(session) => (session.is_some(), session),
-            Err(e) if e.reason() == Some(Reason::CredentialUnreadable) => {
+        (Some(key), Some(store)) => match store.held(&key)? {
+            Held::Nothing => (false, None),
+            Held::Session(session) => (true, Some(*session)),
+            Held::Lost(e) if e.reason() == Some(KEY_UNUSABLE) => return Err(e),
+            Held::Lost(e) => {
                 eprintln!("warning: {}", e.message());
                 (true, None)
             }
-            Err(e) => return Err(e),
         },
         _ => (false, None),
     };
@@ -885,11 +913,12 @@ impl LoggedOut {
 pub fn logout(
     profile: &StoredProfile,
     settings: &LoginSettings,
+    config: &ConfigStore,
     env: &Env,
     json: bool,
     quiet: bool,
 ) -> Result<(), CliError> {
-    let done = forget_login(profile, settings, env)?;
+    let done = forget_login(profile, settings, config, env)?;
     if json {
         output::json(&done.to_json());
     } else if !quiet {
@@ -898,42 +927,90 @@ pub fn logout(
     Ok(())
 }
 
-/// The session under `key`, to end at Salve before it is removed. One that
-/// cannot be read, its key lost or itself damaged, is `Err` in the answer,
-/// with a warning: it goes all the same.
-fn to_end(store: &SessionStore, key: &Key) -> Result<Result<Option<Session>, Ended>, CliError> {
-    match store.get(key) {
-        Ok(found) => Ok(Ok(found)),
-        Err(e) if session::unreadable_entry(&e) => {
-            eprintln!("warning: Salve was not told to end this sign-in: {}", e.message());
-            Ok(Err(Ended {
-                device_forgotten: None,
-                revoked: Some(false),
-            }))
+/// What a removal took out of the vault, to end at Salve once the refresh lock
+/// is released.
+#[derive(Default)]
+struct Taken {
+    sessions: RefCell<Vec<Session>>,
+    /// An entry went that can never be read.
+    lost: Cell<bool>,
+    any: Cell<bool>,
+}
+
+impl Taken {
+    /// Delete the profile's sign-in and keep it here, with the lock held, and
+    /// any waiting on its code. It is the one the profile has now, not one
+    /// read before: a renewal or another sign-in may have finished since.
+    /// Runs twice when another process held the lock, and then takes what
+    /// that one stored too.
+    fn take(&self, store: &SessionStore, profile: &StoredProfile, config: &ConfigStore) -> Result<bool, CliError> {
+        let profiles = configured(config)?;
+        let settings = match profiles.holder(profile) {
+            Ok(name) => profiles.settings::<LoginSettings>(&name)?,
+            // Another removal took the profile, and its sign-in with it.
+            Err(_) => LoginSettings::default(),
+        };
+        let key = settings.key(profile);
+        let held = key.as_ref().map(|k| store.held(k)).transpose()?;
+        let gone = store.forget(profile, key.as_ref())?;
+        match held {
+            None | Some(Held::Nothing) => {}
+            Some(Held::Session(session)) => self.sessions.borrow_mut().push(*session),
+            Some(Held::Lost(e)) => {
+                eprintln!("warning: Salve was not told to end this sign-in: {}", e.message());
+                self.lost.set(true);
+            }
         }
-        Err(e) => Err(e),
+        self.any.set(self.any.get() || gone);
+        Ok(gone)
+    }
+
+    /// End each sign-in at Salve, best effort. Two can be one sign-in, renewed
+    /// in between.
+    fn end(&self) -> Ended {
+        let all = |sum: Option<bool>, one: Option<bool>| match (sum, one) {
+            (Some(a), Some(b)) => Some(a && b),
+            (a, b) => a.or(b),
+        };
+        let mut ended = Ended::default();
+        for s in self.sessions.take() {
+            let one = end_at_salve(&s, s.whole(), "this sign-in");
+            ended.device_forgotten = all(ended.device_forgotten, one.device_forgotten);
+            ended.revoked = all(ended.revoked, one.revoked);
+        }
+        if self.lost.get() {
+            ended.revoked = Some(false);
+        }
+        ended
     }
 }
 
-/// What a login keeps, removed: the sign-in, ended at Salve first (a failure
-/// to reach it, or to read the sign-in, does not stop the removal), any
-/// sign-in waiting on a code, then the browser profile, which a hermetic run
-/// leaves alone.
-fn forget_login(profile: &StoredProfile, settings: &LoginSettings, env: &Env) -> Result<LoggedOut, CliError> {
+/// What a login keeps, removed: the sign-in, which is then ended at Salve (a
+/// failure to reach it, or to read the sign-in, does not stop the removal),
+/// any sign-in waiting on a code, then the browser profile, which a hermetic
+/// run leaves alone. The sign-in is read once before, so that a keychain
+/// dialog is not waited for with the lock held.
+fn forget_login(
+    profile: &StoredProfile,
+    settings: &LoginSettings,
+    config: &ConfigStore,
+    env: &Env,
+) -> Result<LoggedOut, CliError> {
     let store = (env.sessions)()?;
-    let key = settings.key(profile);
-    let ended = match key.as_ref().map(|k| to_end(&store, k)).transpose()? {
-        Some(Ok(Some(s))) => end_at_salve(&s, s.whole(), "this sign-in"),
-        Some(Err(unread)) => unread,
-        Some(Ok(None)) | None => Ended::default(),
-    };
-    let removed = store.lock.forget(|| store.forget(profile, key.as_ref()))?;
+    if let Some(key) = settings.key(profile) {
+        store.held(&key)?;
+    }
+    let taken = Taken::default();
+    let gone = store.lock.forget(|| taken.take(&store, profile, config));
+    // Whatever was taken is ended, also when the removal then failed.
+    let ended = taken.end();
+    gone?;
     let browser = match env.hermetic {
         true => None,
         false => Some(forget_browser(env, profile.storage())?),
     };
     Ok(LoggedOut {
-        session_removed: removed,
+        session_removed: taken.any.get(),
         revoked: ended.revoked,
         device_forgotten: ended.device_forgotten,
         browser_profile_removed: browser,
@@ -950,11 +1027,11 @@ fn forget_browser(env: &Env, storage: &StorageName) -> Result<bool, BrowserError
 
 // -------------------------------------------------------------- profiles
 
-/// `profiles remove`: the browser profile, then the sign-in, ended at Salve
-/// first, then the config entry. The session is read before anything goes, so
-/// a keychain that does not answer leaves the profile whole; one whose key is
-/// lost goes unended, with a warning. The settings that name the entry are
-/// read again with the lock held, after any sign-in that was finishing.
+/// `profiles remove`: the browser profile, the sign-in and the config entry, in
+/// that order; the sign-in is then ended at Salve, as `auth logout` does. It
+/// is read once before anything goes, so a keychain that refuses or does not
+/// answer leaves the profile whole; with the key lost it goes without Salve
+/// being told.
 pub fn remove_login(
     gone: &StoredProfile,
     config: &ConfigStore,
@@ -962,18 +1039,16 @@ pub fn remove_login(
     drop_entry: DropEntry<'_>,
 ) -> Result<(), CliError> {
     let store = (env.sessions)()?;
-    let key = || -> Result<Option<Key>, CliError> {
-        let profiles = configured(config)?;
-        let settings: LoginSettings = profiles.settings(&profiles.holder(gone)?)?;
-        Ok(settings.key(gone))
-    };
-    let session = key()?.map(|k| to_end(&store, &k)).transpose()?;
-    forget_browser(env, gone.storage())?;
-    if let Some(Ok(Some(s))) = session {
-        end_at_salve(&s, s.whole(), "this sign-in");
+    let profiles = configured(config)?;
+    let settings: LoginSettings = profiles.settings(&profiles.holder(gone)?)?;
+    if let Some(key) = settings.key(gone) {
+        store.held(&key)?;
     }
-    let delete = || store.forget(gone, key()?.as_ref());
-    remove_with_browser(&store.lock, gone, |s| forget_browser(env, s), delete, drop_entry).map(drop)
+    let taken = Taken::default();
+    let take = || taken.take(&store, gone, config);
+    let removed = remove_with_browser(&store.lock, gone, |s| forget_browser(env, s), take, drop_entry);
+    taken.end();
+    removed.map(drop)
 }
 
 /// What `profiles leftovers` looks at: the vault, and the browser profiles
@@ -1058,7 +1133,7 @@ pub fn reset(
     if json {
         output::json(&json!({ "schema": "auth-reset/v1", "sessions_removed": removed }));
     } else if !quiet {
-        eprintln!("reset: {removed} stored sign-in(s) and the vault's key removed");
+        eprintln!("reset: {removed} stored sign-in(s) and the vault's key removed; Salve was not told, so each stays live there until it lapses");
     }
     Ok(())
 }

@@ -277,7 +277,7 @@ fn auth_cmd(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
             quiet,
         ),
         AuthCmd::Status { check } => auth::status(&profile, &settings, *check, &ctx.store, ctx.env, ctx.json(), quiet),
-        AuthCmd::Logout => auth::logout(&profile, &settings, ctx.env, ctx.json(), quiet),
+        AuthCmd::Logout => auth::logout(&profile, &settings, &ctx.store, ctx.env, ctx.json(), quiet),
         AuthCmd::Reset { .. } => unreachable!("run() handles auth reset"),
     }
 }

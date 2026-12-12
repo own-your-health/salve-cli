@@ -103,8 +103,9 @@ reset`, `info`, `self-update` and `completions` refuse `--profile` (exit 2).
 `salve profiles rename <FROM> <TO>` keeps the profile signed in. A profile
 removed and added again starts signed out. `salve profiles leftovers` lists
 the sign-ins and browser profiles that no profile in the config has, and
-`--remove <STORAGE_NAME>` ends one at Salve and deletes it after asking, or
-with `--force`. Another `--config` of yours may still use a listed one.
+`--remove <STORAGE_NAME>` ends its sign-ins at Salve and deletes it, after
+asking or with `--force`. Another `--config` of yours may still use a listed
+one, and would be signed out too.
 
 Every command takes `--json` and prints one schema-tagged document, except
 `records export --ndjson`, whose NDJSON stream is the output (`--json` with
@@ -192,7 +193,8 @@ and browser profiles. Scripts may need these changes:
 - `profiles add` of a configured profile is exit 2 (it was 0). A setup step
   that may run twice checks `profiles list --json` first, and adds only a
   name that is not in it.
-- `profiles remove` of an unknown profile is exit 2 (it was 4).
+- `profiles remove` of an unknown profile is exit 2 with `--force` or at a
+  terminal (it was 4). Without either it is exit 6, as for a known one.
 - `profiles add` and `profiles remove` print `profile-change/v1`, with
   `action` and `name`. `profile-add/v1` and `profile-remove/v1`, with their
   `profile`, `added`, `session_removed` and `browser_profile_removed`, are

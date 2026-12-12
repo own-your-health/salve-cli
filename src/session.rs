@@ -240,6 +240,16 @@ pub struct Leftover {
     pub refresh_token: bool,
 }
 
+/// What the vault has under a [`Key`].
+pub enum Held {
+    Nothing,
+    Session(Box<Session>),
+    /// An entry that can never be read: the vault's key is lost or no key
+    /// ([`KEY_UNUSABLE`]), or the entry itself is damaged. It can only be
+    /// removed.
+    Lost(CliError),
+}
+
 /// The sessions, one per profile.
 pub struct SessionStore {
     vault: Vault,
@@ -268,16 +278,36 @@ impl SessionStore {
         SessionStore { vault, lock }
     }
 
-    /// The session stored under `key`, `None` when none is. An entry this
-    /// salve cannot read is an error naming the profile and the command
-    /// that removes it, never what it holds.
-    pub fn get(&self, key: &Key) -> Result<Option<Session>, CliError> {
+    /// What is stored under `key`. An entry that can never be read is
+    /// [`Held::Lost`], which names the command that removes it and quotes
+    /// nothing of it. A keychain that refused, did not answer or is out of
+    /// reach is an error: the entry is fine, and the same command works later.
+    pub fn held(&self, key: &Key) -> Result<Held, CliError> {
         let profile = key.profile.name();
-        let Some(raw) = self.vault.get(&key.to_string()).map_err(|e| remedied(e, profile))? else {
-            return Ok(None);
+        let raw = match self.vault.get(&key.to_string()) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Ok(Held::Nothing),
+            // Told apart by these two, never by `CredentialUnreadable`: a
+            // dialog that nobody answered has that reason too.
+            Err(e) if e.remedy() == Some(vault::REMEDY_DELETE_ENTRY) || e.reason() == Some(KEY_UNUSABLE) => {
+                return Ok(Held::Lost(remedied(e, profile)))
+            }
+            Err(e) => return Err(e),
         };
-        let read: Entry = serde_json::from_str(raw.expose()).map_err(|_| unreadable(profile))?;
-        Session::from_entry(read).map(Some).ok_or_else(|| unreadable(profile))
+        let read = serde_json::from_str::<Entry>(raw.expose()).ok();
+        Ok(match read.and_then(Session::from_entry) {
+            Some(session) => Held::Session(Box::new(session)),
+            None => Held::Lost(unreadable(profile)),
+        })
+    }
+
+    /// [`held`](Self::held), with a lost entry as an error.
+    pub fn get(&self, key: &Key) -> Result<Option<Session>, CliError> {
+        match self.held(key)? {
+            Held::Nothing => Ok(None),
+            Held::Session(session) => Ok(Some(*session)),
+            Held::Lost(e) => Err(e),
+        }
     }
 
     /// The session, for a command that reads Salve: none stored is exit 3,
@@ -321,11 +351,12 @@ impl SessionStore {
     pub fn left_under(&self, storage: &StorageName) -> Result<Vec<Option<Session>>, CliError> {
         let names = self.vault.names()?;
         let prefix = storage.entry("");
-        let read = |name: &String| {
-            let raw = self.vault.get(name).ok()??;
-            Session::from_entry(serde_json::from_str(raw.expose()).ok()?)
+        let read = |name: &String| match self.vault.get(name) {
+            Ok(raw) => Ok(raw.and_then(|raw| Session::from_entry(serde_json::from_str(raw.expose()).ok()?))),
+            Err(e) if e.remedy() == Some(vault::REMEDY_DELETE_ENTRY) => Ok(None),
+            Err(e) => Err(e),
         };
-        Ok(names.iter().filter(|n| n.starts_with(&prefix)).map(read).collect())
+        names.iter().filter(|n| n.starts_with(&prefix)).map(read).collect()
     }
 
     /// Delete the entries counted in `left`, which no profile has, and what
@@ -380,12 +411,6 @@ impl ParkingSlot for VaultSlot<'_> {
     fn clear(&self) -> Result<(), CliError> {
         self.vault.delete(&self.name).map(|_| ())
     }
-}
-
-/// Whether `e` says that an entry is there and cannot be read, its key lost
-/// or itself damaged: it can still be removed.
-pub fn unreadable_entry(e: &CliError) -> bool {
-    matches!(e.reason(), Some(Reason::CredentialUnreadable) | Some(KEY_UNUSABLE))
 }
 
 /// A profile with no session: exit 3, naming the sign-in.

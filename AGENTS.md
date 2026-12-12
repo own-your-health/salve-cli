@@ -87,9 +87,16 @@ sign-in of the profile may have finished meanwhile. A sign-in waiting on its cod
 
 Every write and removal of a session goes through `SessionStore::lock`,
 renewals included; the lock is not re-entrant. Tokens salve drops are ended
-at Salve while they are still stored: a replaced sign-in, a sign-in that did
-not store, `auth logout`, `profiles remove`, `profiles leftovers --remove`.
-`auth reset` is the one that does not.
+at Salve: a replaced sign-in, a sign-in that did not store, `auth logout`,
+`profiles remove`, `profiles leftovers --remove`. `auth reset` is the one that
+does not. A removal takes the sign-in the profile has once the lock is held,
+not one read before (`auth::Taken`), and ends it after the lock is released.
+Only `Held::Lost` may be removed unread: a keychain that refused, did not
+answer or is out of reach is an error, whatever its `reason`.
+
+A run that takes a stored session again (`Live::renew`) compares its patient
+and clinic with those it started with, before it spends the refresh token and
+before it reads with it.
 
 ## Salve
 
