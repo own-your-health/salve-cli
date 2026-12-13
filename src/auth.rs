@@ -819,11 +819,7 @@ pub fn status(
                 Ok(_) => Some(true),
                 // A keychain that did not give the key, or another account's
                 // sign-in, says nothing of whether this one is signed in.
-                Err(e)
-                    if e.is_auth()
-                        && !e.key_not_given()
-                        && e.reason() != Some(pk_cli_core::Reason::AccountMismatch) =>
-                {
+                Err(e) if e.is_auth() && !e.key_not_given() && e.reason() != Some(crate::live::SIGN_IN_CHANGED) => {
                     Some(false)
                 }
                 Err(e) => return Err(e),
@@ -1058,7 +1054,6 @@ fn forget_login(
     })
 }
 
-/// The kept browser profile, which a hermetic run leaves alone.
 /// How a sign-out went whose session is deleted: the removal's error comes
 /// first, since it says that the command must be run again, and the browser
 /// profile's is then a warning.
@@ -1070,6 +1065,7 @@ fn settled<G, T>(gone: Result<G, CliError>, browser: Result<T, BrowserError>) ->
     Ok(browser?)
 }
 
+/// The kept browser profile, which a hermetic run leaves alone.
 fn forget_browser(env: &Env, storage: &StorageName) -> Result<bool, BrowserError> {
     if env.hermetic {
         return Ok(false);

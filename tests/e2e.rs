@@ -27,6 +27,7 @@ use pk_cli_secrets::Secret;
 use salve::app::{self, Config, Env};
 use salve::auth::LoginSettings;
 use salve::cli::Cli;
+use salve::live::SIGN_IN_CHANGED;
 use salve::session::{Held, Key, SessionStore};
 use serde_json::Value;
 
@@ -1261,6 +1262,68 @@ fn a_logout_drops_a_waiting_sign_in() {
     assert!(h.waiting("adult1"));
     assert_eq!(h.run(&["auth", "logout", "--profile", "adult1"]), 0);
     assert!(h.entries().is_empty());
+}
+
+/// `auth status --check` says whether Salve still takes the sign-in. A
+/// keychain that does not give the key when the renewal stores the new tokens
+/// says nothing of that: the command's error is the keychain's, and no status
+/// is printed (it is printed only on success), so nothing reads "not valid".
+/// The key's id moving stands in for another run that made the key again,
+/// which makes this run read the keychain for the write.
+#[test]
+fn a_check_whose_keychain_refuses_is_not_a_sign_in_that_lapsed() {
+    let cases = [
+        (1, Some(Refusal::Denied), Reason::KeyNotRead),
+        (3, Some(Refusal::Refused), Reason::KeyNotRead),
+        (5, None, Reason::KeychainUnreachable),
+    ];
+    for (code, refusal, reason) in cases {
+        let h = short();
+        assert_eq!(h.run(&["profiles", "add", "adult1"]), 0);
+        assert_eq!(h.run(&login("adult1")), 0);
+        let (keys, id) = (h.keys.clone(), h.dir.join("vault").join(".key.id"));
+        h.stub.meanwhile(RENEWAL, move || {
+            std::fs::write(&id, "0123456789abcdef0123456789abcdef").unwrap();
+            match refusal {
+                Some(how) => keys.refuse(how),
+                None => keys.cut_off(),
+            }
+        });
+        let e = h
+            .outcome(&["auth", "status", "--check", "--profile", "adult1", "--json"])
+            .unwrap_err();
+        assert_eq!((e.exit_code(), e.reason()), (code, Some(reason)), "{e}");
+        assert_eq!(h.stub.refreshes(), 1);
+        h.keys.reconnect();
+    }
+}
+
+/// A check during which the profile was signed in to another account is that
+/// change (`sign_in_changed`), not a sign-in Salve no longer takes: the
+/// other sign-in ends this run's, so its query is refused, and the renewal
+/// finds the other patient stored.
+#[test]
+fn a_check_whose_profile_changed_account_says_so() {
+    let h = H::new(Scenario {
+        no_mfa: true,
+        ..Scenario::default()
+    });
+    assert_eq!(h.run(&["profiles", "add", "adult1"]), 0);
+    assert_eq!(h.run(&login("adult1")), 0);
+    let (store, key) = (h.store(), h.key("adult1"));
+    let (dir, keys, stub) = (h.dir.clone(), h.keys.clone(), h.stub.origin());
+    h.stub.meanwhile("app GetPatientId", move || {
+        // `auth login --overwrite` with another patient's account.
+        let again = [&login("adult1")[..], &["--overwrite"]].concat();
+        outcome_in(&dir, keys, &stub, &again).unwrap();
+        let mut other = store.get(&key).unwrap().unwrap();
+        other.patient_id = "100999".into();
+        store.put(&key, &other).unwrap();
+    });
+    let e = h
+        .outcome(&["auth", "status", "--check", "--profile", "adult1", "--json"])
+        .unwrap_err();
+    assert_eq!((e.exit_code(), e.reason()), (3, Some(SIGN_IN_CHANGED)), "{e}");
 }
 
 /// A renewal whose profile goes meanwhile puts nothing back, with the name

@@ -198,8 +198,8 @@ Nothing to do for sign-ins. Scripts change where they relied on one of these:
   `keychain_unreachable` (exit 5). `credential_unreadable` is only a stored
   sign-in that is damaged.
 - `auth status --check` returns that error when the keychain does not give the
-  key, or when the profile was signed in to another account meanwhile. It
-  reported the sign-in as not valid (exit 0).
+  key, and `sign_in_changed` (exit 3) when the profile was signed in to another
+  account meanwhile. It reported the sign-in as not valid (exit 0).
 - `auth logout` and `profiles remove` that fail to delete the sign-in report
   that, with a Chrome open on the browser profile as a warning beside it. The
   browser profile's error replaced it.
