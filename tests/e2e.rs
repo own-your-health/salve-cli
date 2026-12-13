@@ -19,7 +19,7 @@ use base64::Engine;
 use clap::Parser;
 use common::{Scenario, Stub, CLINIC_ID, CODE, EMAIL, PASSWORD, PATIENT_ID};
 use pk_cli_auth::otp::ParkingSlot;
-use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault};
+use pk_cli_auth::vault::{KeyStore, MemoryKeys, Refusal, Vault};
 use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile, NEWER_KEY};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, Reason};
@@ -27,7 +27,8 @@ use pk_cli_secrets::Secret;
 use salve::app::{self, Config, Env};
 use salve::auth::LoginSettings;
 use salve::cli::Cli;
-use salve::session::{Key, SessionStore};
+use salve::live::SIGN_IN_CHANGED;
+use salve::session::{Held, Key, SessionStore};
 use serde_json::Value;
 
 const SIGN_IN_VAR: &str = "SALVE_E2E_SIGN_IN";
@@ -1263,6 +1264,68 @@ fn a_logout_drops_a_waiting_sign_in() {
     assert!(h.entries().is_empty());
 }
 
+/// `auth status --check` says whether Salve still takes the sign-in. A
+/// keychain that does not give the key when the renewal stores the new tokens
+/// says nothing of that: the command's error is the keychain's, and no status
+/// is printed (it is printed only on success), so nothing reads "not valid".
+/// The key's id moving stands in for another run that made the key again,
+/// which makes this run read the keychain for the write.
+#[test]
+fn a_check_whose_keychain_refuses_is_not_a_sign_in_that_lapsed() {
+    let cases = [
+        (1, Some(Refusal::Denied), Reason::KeyNotRead),
+        (3, Some(Refusal::Refused), Reason::KeyNotRead),
+        (5, None, Reason::KeychainUnreachable),
+    ];
+    for (code, refusal, reason) in cases {
+        let h = short();
+        assert_eq!(h.run(&["profiles", "add", "adult1"]), 0);
+        assert_eq!(h.run(&login("adult1")), 0);
+        let (keys, id) = (h.keys.clone(), h.dir.join("vault").join(".key.id"));
+        h.stub.meanwhile(RENEWAL, move || {
+            std::fs::write(&id, "0123456789abcdef0123456789abcdef").unwrap();
+            match refusal {
+                Some(how) => keys.refuse(how),
+                None => keys.cut_off(),
+            }
+        });
+        let e = h
+            .outcome(&["auth", "status", "--check", "--profile", "adult1", "--json"])
+            .unwrap_err();
+        assert_eq!((e.exit_code(), e.reason()), (code, Some(reason)), "{e}");
+        assert_eq!(h.stub.refreshes(), 1);
+        h.keys.reconnect();
+    }
+}
+
+/// A check during which the profile was signed in to another account is that
+/// change (`sign_in_changed`), not a sign-in Salve no longer takes: the
+/// other sign-in ends this run's, so its query is refused, and the renewal
+/// finds the other patient stored.
+#[test]
+fn a_check_whose_profile_changed_account_says_so() {
+    let h = H::new(Scenario {
+        no_mfa: true,
+        ..Scenario::default()
+    });
+    assert_eq!(h.run(&["profiles", "add", "adult1"]), 0);
+    assert_eq!(h.run(&login("adult1")), 0);
+    let (store, key) = (h.store(), h.key("adult1"));
+    let (dir, keys, stub) = (h.dir.clone(), h.keys.clone(), h.stub.origin());
+    h.stub.meanwhile("app GetPatientId", move || {
+        // `auth login --overwrite` with another patient's account.
+        let again = [&login("adult1")[..], &["--overwrite"]].concat();
+        outcome_in(&dir, keys, &stub, &again).unwrap();
+        let mut other = store.get(&key).unwrap().unwrap();
+        other.patient_id = "100999".into();
+        store.put(&key, &other).unwrap();
+    });
+    let e = h
+        .outcome(&["auth", "status", "--check", "--profile", "adult1", "--json"])
+        .unwrap_err();
+    assert_eq!((e.exit_code(), e.reason()), (3, Some(SIGN_IN_CHANGED)), "{e}");
+}
+
 /// A renewal whose profile goes meanwhile puts nothing back, with the name
 /// added again or not.
 #[test]
@@ -1375,31 +1438,36 @@ fn a_keychain_that_refuses_stops_a_removal_with_nothing_changed() {
         vec!["profiles", "remove", "adult1", "--force"],
         vec!["profiles", "leftovers", "--remove", &left, "--force"],
     ];
-    let refuses = |denial| -> Arc<dyn KeyStore> {
-        let keys = h.keys.clone();
-        Arc::new(Refuses { keys, denial })
-    };
-    // As `CredentialStore::get` says a denial, and as the library says one it
-    // can tell from other failures, whose reason is a damaged entry's too.
-    let denied = || CliError::Keychain("reading credential: the user name or passphrase is not correct".into());
-    let refused = || CliError::Auth("the keychain refused the read".into()).because(Reason::CredentialUnreadable);
+    // How cli-common's own stand-in refuses (`MemoryKeys::refuse`): a denial
+    // (exit 1), macOS's refusal (exit 3, `key_not_read`), and a dialog nobody
+    // answers past salve's wait (exit 3); then a keychain out of reach (exit 5).
+    let unanswered: Arc<dyn KeyStore> = Arc::new(Refuses {
+        keys: h.keys.clone(),
+        denial: None,
+    });
     let refusals = [
-        (1, refuses(Some(denied))),
-        (3, refuses(Some(refused))),
-        (3, refuses(None)),
-        (5, h.keys.clone()),
+        (1, Some(Refusal::Denied), h.keys.clone() as Arc<dyn KeyStore>),
+        (3, Some(Refusal::Refused), h.keys.clone()),
+        (3, None, unanswered),
+        (5, None, h.keys.clone()),
     ];
     let state = || (h.entries(), std::fs::read(h.config()).unwrap(), h.stub.log().len());
     let before = state();
-    for (code, keys) in refusals {
-        if code == 5 {
-            h.keys.cut_off();
+    for (code, refusal, keys) in refusals {
+        match (code, refusal) {
+            (5, _) => h.keys.cut_off(),
+            (_, Some(how)) => h.keys.refuse(how),
+            _ => {}
         }
         for command in &commands {
             let e = outcome_in(&h.dir, keys.clone(), &h.stub.origin(), command).unwrap_err();
             assert_eq!(e.exit_code(), code, "{command:?}: {e}");
+            if code < 5 {
+                assert_eq!(e.reason(), Some(Reason::KeyNotRead), "{command:?}: {e}");
+            }
             assert_eq!(state(), before, "{code} {command:?}");
         }
+        h.keys.reconnect();
     }
     h.keys.reconnect();
     for command in &commands[3..] {
@@ -1407,6 +1475,29 @@ fn a_keychain_that_refuses_stops_a_removal_with_nothing_changed() {
     }
     assert_eq!(h.ended(), (2, 2, 2));
     assert!(h.entries().is_empty());
+}
+
+/// A stored sign-in that is damaged (it does not decrypt into a session) is the
+/// other case: lost, not refused. `auth status` names it, and `auth logout`
+/// deletes it without telling Salve, which it cannot read to tell.
+#[test]
+fn a_damaged_sign_in_is_lost_not_refused() {
+    let h = H::new(Scenario::default());
+    h.signed_in("adult1");
+    let key = h.key("adult1");
+    Vault::new(h.keys.clone(), h.dir.join("vault"))
+        .put(&key.to_string(), &Secret::new("not a session"))
+        .unwrap();
+    match h.store().held(&key) {
+        Ok(Held::Lost(e)) => assert_eq!(e.reason(), Some(Reason::CredentialUnreadable), "{e}"),
+        Ok(_) => panic!("a damaged entry read as something else"),
+        Err(e) => panic!("a damaged entry is an error: {e}"),
+    }
+    assert_eq!(h.run(&["auth", "status", "--profile", "adult1"]), 0);
+    let sent = h.stub.log().len();
+    assert_eq!(h.run(&["auth", "logout", "--profile", "adult1"]), 0);
+    assert!(h.entries().is_empty());
+    assert_eq!(h.stub.log().len(), sent, "nothing was sent for it");
 }
 
 /// A command that cannot ask says so before it reads anything: no dialog, no
@@ -1583,17 +1674,23 @@ fn a_code_waits_for_a_keychain_that_refuses() {
     assert_eq!(h.run(&login("adult1")), 3);
     let code = ["auth", "login", "--profile", "adult1", "--code", CODE];
     let before = (h.entries(), h.stub.log().len());
-    let denied = || CliError::Keychain("reading credential: not allowed".into());
-    let refused = || CliError::Auth("the keychain refused the read".into()).because(Reason::CredentialUnreadable);
-    for (exit, denial) in [(1, Some(denied as fn() -> CliError)), (3, Some(refused)), (3, None)] {
-        let keys = Arc::new(Refuses {
-            keys: h.keys.clone(),
-            denial,
-        });
+    let unanswered: Arc<dyn KeyStore> = Arc::new(Refuses {
+        keys: h.keys.clone(),
+        denial: None,
+    });
+    for (exit, refusal, keys) in [
+        (1, Some(Refusal::Denied), h.keys.clone() as Arc<dyn KeyStore>),
+        (3, Some(Refusal::Refused), h.keys.clone()),
+        (3, None, unanswered),
+    ] {
+        if let Some(how) = refusal {
+            h.keys.refuse(how);
+        }
         let e = outcome_in(&h.dir, keys, &h.stub.origin(), &code).unwrap_err();
         assert_eq!(e.exit_code(), exit, "{e}");
-        assert!(e.message().contains("keychain") || exit == 1, "{e}");
+        assert_eq!(e.reason(), Some(Reason::KeyNotRead), "{e}");
         assert_eq!((h.entries(), h.stub.log().len()), before);
+        h.keys.reconnect();
     }
     assert_eq!(h.run(&code), 0);
     assert_eq!(h.stub.codes_sent(), 1);

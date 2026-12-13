@@ -14,6 +14,7 @@
 use std::cell::{Cell, RefCell};
 
 use pk_cli_auth::profile::store_renewal;
+use pk_cli_auth::refresh_lock::Renewing;
 use pk_cli_config::profile::Profiles;
 use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::Secret;
@@ -108,7 +109,9 @@ impl<'a> Live<'a> {
         self.renewals.set(self.renewals.get() + 1);
         self.fresh.set(true);
         let held = Secret::new(self.session.borrow().id_token.expose());
+        let same = |s: &_| self.same_account(s).map(|()| true);
         let renewed = self.store.lock.renew(
+            Renewing::For(&same),
             || self.store.load(&self.key),
             |stored| stored.id_token.expose() == held.expose() || stored.lapsing((self.now)()),
             |mut s| {
