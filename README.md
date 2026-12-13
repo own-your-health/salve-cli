@@ -188,6 +188,24 @@ A profile's storage name is the name it was added with; a profile added by
 v0.2.0 or later has 16 random hex digits after it. A rename does not change
 it.
 
+## Upgrading to v0.3.0
+
+Nothing to do for sign-ins. Scripts change where they relied on one of these:
+
+- A keychain that did not give the vault's key has `error.reason`
+  `key_not_read`: exit 1 for a denied dialog, exit 3 for a refusal or a dialog
+  nobody answered. A lost key is `vault_key_unusable`, a keychain out of reach
+  `keychain_unreachable` (exit 5). `credential_unreadable` is only a stored
+  sign-in that is damaged.
+- `auth status --check` returns that error when the keychain does not give the
+  key, or when the profile was signed in to another account meanwhile. It
+  reported the sign-in as not valid (exit 0).
+- `auth logout` and `profiles remove` that fail to delete the sign-in report
+  that, with a Chrome open on the browser profile as a warning beside it. The
+  browser profile's error replaced it.
+
+Going back to v0.2.0 works.
+
 ## Upgrading from v0.1.x
 
 Nothing to do for sign-ins: the profiles you have keep their names, sign-ins

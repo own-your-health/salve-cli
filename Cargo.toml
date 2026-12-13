@@ -1,7 +1,7 @@
 [package]
 name = "salve-cli"
 description = "Unofficial read-only CLI for Salve, the fertility clinics' patient app: documents, files, messages, forms and video visits as health-records/v1."
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-only"
@@ -18,15 +18,15 @@ name = "salve"
 path = "src/main.rs"
 
 [dependencies]
-pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.55.0", features = ["reqwest"] }
-pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.55.0" }
-pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.55.0" }
-pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.55.0" }
-pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.55.0" }
-pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.55.0" }
+pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0", features = ["reqwest"] }
+pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
+pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
+pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
+pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
+pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
 # `auth login --browser`: Salve's own sign-in page in the profile's Chrome.
-pk-cli-browser = { git = "https://github.com/piekstra/cli-common", tag = "v0.55.0" }
-pk-med-records = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.16" }
+pk-cli-browser = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
+pk-med-records = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.19" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
@@ -43,7 +43,7 @@ getrandom = "0.3"
 libc = "0.2"
 
 [dev-dependencies]
-pk-med-records = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.16", features = ["test-util"] }
+pk-med-records = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.19", features = ["test-util"] }
 assert_cmd = "2"
 predicates = "3"
 

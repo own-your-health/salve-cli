@@ -817,7 +817,15 @@ pub fn status(
             let live = Live::new(store, key, s, &profiles, &now)?;
             match live.query(&queries::PATIENT_ID, &json!({})) {
                 Ok(_) => Some(true),
-                Err(e) if e.is_auth() => Some(false),
+                // A keychain that did not give the key, or another account's
+                // sign-in, says nothing of whether this one is signed in.
+                Err(e)
+                    if e.is_auth()
+                        && !e.key_not_given()
+                        && e.reason() != Some(pk_cli_core::Reason::AccountMismatch) =>
+                {
+                    Some(false)
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1038,10 +1046,10 @@ fn forget_login(
         return Err(CliError::Other("the stored sign-in was not deleted".into()));
     }
     let browser = match env.hermetic {
-        true => None,
-        false => Some(forget_browser(env, profile.storage())?),
+        true => Ok(None),
+        false => forget_browser(env, profile.storage()).map(Some),
     };
-    gone?;
+    let browser = settled(gone, browser)?;
     Ok(LoggedOut {
         session_removed: removed,
         revoked: ended.revoked,
@@ -1051,6 +1059,17 @@ fn forget_login(
 }
 
 /// The kept browser profile, which a hermetic run leaves alone.
+/// How a sign-out went whose session is deleted: the removal's error comes
+/// first, since it says that the command must be run again, and the browser
+/// profile's is then a warning.
+fn settled<G, T>(gone: Result<G, CliError>, browser: Result<T, BrowserError>) -> Result<T, CliError> {
+    if let (Err(_), Err(e)) = (&gone, &browser) {
+        eprintln!("warning: {e}");
+    }
+    gone?;
+    Ok(browser?)
+}
+
 fn forget_browser(env: &Env, storage: &StorageName) -> Result<bool, BrowserError> {
     if env.hermetic {
         return Ok(false);
@@ -1081,7 +1100,15 @@ pub fn remove_login(
         removal.end_first(held);
     }
     let take = || removal.take(&store, gone, config);
-    let removed = remove_with_browser(&store.lock, gone, |s| forget_browser(env, s), take, drop_entry);
+    // The session was read above, so a keychain that refuses has stopped it there.
+    let removed = remove_with_browser(
+        &store.lock,
+        gone,
+        || Ok(()),
+        |s| forget_browser(env, s),
+        take,
+        drop_entry,
+    );
     removal.end_taken();
     removed.map(drop)
 }
@@ -1199,6 +1226,21 @@ mod tests {
             "the code was refused: Invalid code received for user — 2 more attempts before the waiting login is discarded"
         );
         assert_eq!(without_retry("Salve refused the code"), "Salve refused the code");
+    }
+
+    /// Both can fail: the refresh lock was not had in time, and a Chrome is
+    /// open on the browser profile. The error is the lock's.
+    #[test]
+    fn a_browser_error_does_not_replace_the_removals() {
+        let lock = || Err::<bool, _>(CliError::Upstream("the lock was not had".into()));
+        let in_use = || Err::<bool, _>(BrowserError::ProfileInUse("a Chrome has it".into()));
+        for browser in [in_use(), Ok(true)] {
+            let e = settled(lock(), browser).unwrap_err();
+            assert_eq!((e.exit_code(), e.message()), (5, "the lock was not had"));
+        }
+        let e = settled(Ok(true), in_use()).unwrap_err();
+        assert!(e.message().contains("a Chrome has it"), "{e}");
+        assert!(settled(Ok(false), Ok(true)).unwrap());
     }
 
     #[test]
