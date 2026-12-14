@@ -17,7 +17,7 @@ stays on the cli-common tag medical-common pins.
 |---|---|
 | `src/cli.rs` | the clap tree |
 | `src/app.rs` | the commands, argument checks, output; `Env` (where sign-ins are kept, whether the run is hermetic, whether it may prompt, a stub's address and the config's lock folder), `Profiled` (what `profiles` removes) and `run`, which the in-process tests call |
-| `src/auth.rs` | `auth login` (stdin, environment, 1Password, browser, `--code`), `status`, `logout`, `reset`; `LoginSettings`, the profile's clinic and label in config |
+| `src/auth.rs` | `auth login` (stdin, environment, 1Password, browser, `--code`), `status`, `logout`, `reset` (`reset_done`, `auth-reset/v1`'s shared fields); `LoginSettings`, the profile's clinic and label in config. `auth key` is in `src/app.rs`; it and `auth reset` refuse `--profile` |
 | `src/srp.rs` | Cognito's SRP: the password's proof, never the password |
 | `src/cognito.rs` | the Cognito calls: sign-in, the texted code, renewal, revocation, and how its errors map to exit codes |
 | `src/endpoints.rs` | Salve's hosts, as constants, or a loopback stub's |
@@ -94,7 +94,9 @@ can be run again when it is interrupted. Then it takes the sign-in the profile
 has once the lock is held, and ends that after, if it is another
 (`auth::Removal`).
 Only `Held::Lost` may be removed unread: a keychain that refused, did not
-answer or is out of reach is an error, whatever its `reason`.
+answer or is out of reach is an error, whatever its `reason`. A key read
+without a terminal ends after 60 seconds (exit 3, `key_not_read`): stop calling
+the command and tell the owner, since each run raises another dialog.
 
 A run that takes a stored session again (`Live::renew`) compares its patient
 and clinic with those it started with, before it spends the refresh token and

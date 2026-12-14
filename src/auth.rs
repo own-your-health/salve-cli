@@ -1187,13 +1187,40 @@ pub fn reset(
     if !force {
         pk_cli_core::confirm::confirm(force, &reset_question(&store, || configured(config)))?;
     }
-    let removed = store.clear()?;
+    let v = reset_done(&store)?;
     if json {
-        output::json(&json!({ "schema": "auth-reset/v1", "sessions_removed": removed }));
+        output::json(&v);
     } else if !quiet {
-        eprintln!("reset: {removed} stored sign-in(s) and the vault's key removed; Salve was not told, so each stays live there until it lapses");
+        eprintln!("{}", reset_text(&v));
     }
     Ok(())
+}
+
+/// The reset itself, once asked, and its `auth-reset/v1` document: the
+/// family's (cli-common DESIGN §2.5), `entries_removed` and
+/// `ended_at_provider`. `sessions_removed` is v0.3's name for the count,
+/// deprecated, and goes at the next minor.
+pub fn reset_done(store: &SessionStore) -> Result<Value, CliError> {
+    let removed = store.clear()?;
+    Ok(json!({
+        "schema": "auth-reset/v1",
+        "entries_removed": removed,
+        "sessions_removed": removed,
+        "ended_at_provider": false,
+        "remedy": format!(
+            "sign in again: `{BIN} auth login --profile <NAME> --op-item op://VAULT/ITEM` (or `--stdin`, or `--browser`)"
+        ),
+    }))
+}
+
+/// What `auth reset` says on stderr without `--json`.
+pub fn reset_text(v: &Value) -> String {
+    format!(
+        "reset: {} stored sign-in(s) and the vault's key removed; Salve was not told, so each stays \
+         live there until it lapses; {}",
+        v["entries_removed"],
+        v["remedy"].as_str().unwrap_or_default()
+    )
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ test:
 	$(CARGO) test
 
 lint:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets --locked -- -D warnings
 
 fmt:
 	$(CARGO) fmt

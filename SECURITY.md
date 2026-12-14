@@ -62,7 +62,13 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
 - A sign-in, a renewal and each removal hold one lock file
   (`~/.config/salve/token-refresh.lock`) while they change what is stored,
   and a renewal stores nothing for a profile that was removed meanwhile.
-- The config file holds the profile names and each one's clinic and label.
+- The config file holds the profile names and each one's clinic and label. The
+  first storage name written to it leaves a copy of the file as it was beside
+  it, `config.json.before-storage-names` (owner-only), for going back to a
+  release before.
+- A keychain dialog nobody answers: at a terminal the command waits for it;
+  without one, it ends after 60 seconds with exit 3 (`key_not_read`), and
+  `SALVE_KEYCHAIN_WAIT` sets another wait.
 
 ## What salve never does
 
