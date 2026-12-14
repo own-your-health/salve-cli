@@ -120,7 +120,7 @@ it is exit 2).
 | `api` | `api-response/v1`: the query's `data` and `errors`, as Salve answers them |
 | `auth login` / `status` / `logout` | `auth-login/v1` / `auth-status/v1` / `auth-logout/v1` |
 | `auth reset [--force]` | `auth-reset/v1`, the family's: `entries_removed`, and `sessions_removed`, the same count, deprecated: it goes at the next minor version; `ended_at_provider: false`, since Salve is not told; `remedy`, the command that signs in again. No profile |
-| `auth key [--no-dialog\|--wait <SECONDS>]` | `auth-key/v1`: reads the vault's key past every cache and says whether macOS asked. No profile. Run it once at the screen after an install or an update and choose Always Allow |
+| `auth key [--no-dialog\|--wait <SECONDS>]` | `auth-key/v1`: reads the vault's key past every cache and says whether macOS asked. No profile. Run it once at the screen after an install or an update and choose Always Allow. Exit 0 when it read the key; 1 when the key is lost (its remedy names `salve auth reset`); 3 when the key was not given (`key_not_read`: a denied dialog, `--no-dialog` when one is needed, `--wait` ran out); 2 with `--profile` |
 | `profiles list` | `profile-list/v1` |
 | `profiles add` / `rename` / `remove` | `profile-change/v1` |
 | `profiles leftovers` / `--remove` | `profile-leftovers/v1` / `profile-leftover-removed/v1` |
