@@ -151,7 +151,18 @@ pub fn main() {
     match run(&cli, &Env::for_binary()) {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),
-        Err(e) => std::process::exit(output::fail(&e, cli.common.json)),
+        Err(e) => {
+            // An export that failed before its stream began: after the line
+            // people read, its `--json` document as stderr's last line, for
+            // medrec to read its reason (medical-common v0.6.20). One that
+            // failed after the header ended its stream already.
+            if let Command::Records(RecordsCmd::Export(a)) = &cli.command {
+                if a.ndjson && !cli.common.json {
+                    std::process::exit(pk_med_records::fail_before_header(&e));
+                }
+            }
+            std::process::exit(output::fail(&e, cli.common.json));
+        }
     }
 }
 
@@ -172,24 +183,15 @@ pub fn run(cli: &Cli, env: &Env) -> Result<i32, CliError> {
         export_args(cli, args)?;
         return export(&ctx, args);
     }
-    dispatch(&ctx).map(|()| 0)
+    dispatch(&ctx)
 }
 
-fn dispatch(ctx: &Ctx) -> Result<(), CliError> {
+/// The command; `Ok` with the exit code to end with: a report's own (`auth
+/// key`), else 0.
+fn dispatch(ctx: &Ctx) -> Result<i32, CliError> {
     let cli = ctx.cli;
-    match &cli.command {
-        Command::Auth(AuthCmd::Reset { force }) => {
-            ctx.no_profile("auth reset")?;
-            auth::reset(
-                *force,
-                ctx.interactive(),
-                &ctx.store,
-                ctx.env,
-                ctx.json(),
-                cli.common.quiet,
-            )
-        }
-        Command::Auth(cmd) => auth_cmd(ctx, cmd),
+    let done = match &cli.command {
+        Command::Auth(cmd) => return auth_cmd(ctx, cmd),
         Command::Profiles(cmd) => {
             ctx.no_profile("profiles")?;
             run_without_adopt(
@@ -255,31 +257,62 @@ fn dispatch(ctx: &Ctx) -> Result<(), CliError> {
             output::json(&serde_json::to_value(&info).expect("CliInfo serializes"));
             Ok(())
         }
-    }
+    };
+    done.map(|()| 0)
 }
 
 // ------------------------------------------------------------------ auth
 
-fn auth_cmd(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
+/// `auth`; `Ok` with the exit code to end with: `auth key`'s report's own,
+/// else 0. `auth key` and `auth reset` take no profile; the others resolve
+/// theirs.
+fn auth_cmd(ctx: &Ctx, cmd: &AuthCmd) -> Result<i32, CliError> {
     let quiet = ctx.cli.common.quiet;
-    let cfg = ctx.config()?;
-    let profile = ctx.profile(&cfg)?;
-    let settings: LoginSettings = cfg.profiles.settings(profile.name())?;
-    match cmd {
-        AuthCmd::Login(args) => auth::login(
-            args,
-            &profile,
-            &settings,
-            &ctx.store,
-            ctx.env,
-            ctx.interactive(),
-            ctx.json(),
-            quiet,
-        ),
-        AuthCmd::Status { check } => auth::status(&profile, &settings, *check, &ctx.store, ctx.env, ctx.json(), quiet),
-        AuthCmd::Logout => auth::logout(&profile, &settings, &ctx.store, ctx.env, ctx.json(), quiet),
-        AuthCmd::Reset { .. } => unreachable!("run() handles auth reset"),
-    }
+    let signed_in = || -> Result<(StoredProfile, LoginSettings), CliError> {
+        let cfg = ctx.config()?;
+        let profile = ctx.profile(&cfg)?;
+        let settings: LoginSettings = cfg.profiles.settings(profile.name())?;
+        Ok((profile, settings))
+    };
+    let done = match cmd {
+        AuthCmd::Key(args) => return auth_key(ctx, args),
+        AuthCmd::Reset { force } => {
+            ctx.no_profile("auth reset")?;
+            auth::reset(*force, ctx.interactive(), &ctx.store, ctx.env, ctx.json(), quiet)
+        }
+        AuthCmd::Login(args) => {
+            let (profile, settings) = signed_in()?;
+            auth::login(
+                args,
+                &profile,
+                &settings,
+                &ctx.store,
+                ctx.env,
+                ctx.interactive(),
+                ctx.json(),
+                quiet,
+            )
+        }
+        AuthCmd::Status { check } => {
+            let (profile, settings) = signed_in()?;
+            auth::status(&profile, &settings, *check, &ctx.store, ctx.env, ctx.json(), quiet)
+        }
+        AuthCmd::Logout => {
+            let (profile, settings) = signed_in()?;
+            auth::logout(&profile, &settings, &ctx.store, ctx.env, ctx.json(), quiet)
+        }
+    };
+    done.map(|()| 0)
+}
+
+/// `auth key`: the vault's key read past every cache, with a lost key naming
+/// `auth reset`, as every other read does. Its report is printed here, and its
+/// exit code returned for `main` to end with.
+fn auth_key(ctx: &Ctx, args: &pk_cli_auth::key::KeyArgs) -> Result<i32, CliError> {
+    ctx.no_profile("auth key")?;
+    let store = (ctx.env.sessions)()?;
+    let check = store.vault().check_key(args)?.map_failure(crate::session::lost_key);
+    Ok(check.emit(ctx.json()))
 }
 
 // -------------------------------------------------------------- profiles

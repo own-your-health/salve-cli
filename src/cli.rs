@@ -116,6 +116,12 @@ pub enum AuthCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Read the vault's key from the keychain past every cache and say whether
+    /// macOS had to ask (auth-key/v1). The first command to run after an
+    /// install or an update, at the screen, choosing Always Allow. Exit 3
+    /// (`key_not_read`) when the key was not given, or `--no-dialog` finds that
+    /// the next read would ask. Takes no --profile.
+    Key(pk_cli_auth::key::KeyArgs),
 }
 
 #[derive(Args, Debug)]

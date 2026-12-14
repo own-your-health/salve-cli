@@ -118,22 +118,53 @@ it is exit 2).
 | `documents list` / `download` | `document-list/v1` / `document-download/v1`, `document-download-batch/v1` |
 | `orgs list` | `org-list/v1`: the clinics the profiles signed in to, from local config |
 | `api` | `api-response/v1`: the query's `data` and `errors`, as Salve answers them |
-| `auth login` / `status` / `logout` / `reset` | `auth-login/v1` / `auth-status/v1` / `auth-logout/v1` / `auth-reset/v1` |
+| `auth login` / `status` / `logout` | `auth-login/v1` / `auth-status/v1` / `auth-logout/v1` |
+| `auth reset [--force]` | `auth-reset/v1`, the family's: `entries_removed`, and `sessions_removed`, the same count, deprecated: it goes at the next minor version; `ended_at_provider: false`, since Salve is not told; `remedy`, the command that signs in again. No profile |
+| `auth key [--no-dialog\|--wait <SECONDS>]` | `auth-key/v1`: reads the vault's key past every cache and says whether macOS asked. No profile. Run it once at the screen after an install or an update and choose Always Allow. Exit 0 when it read the key; 1 when the key is lost (its remedy names `salve auth reset`); 3 when the key was not given (`key_not_read`: a denied dialog, `--no-dialog` when one is needed, `--wait` ran out); 2 with `--profile` |
 | `profiles list` | `profile-list/v1` |
 | `profiles add` / `rename` / `remove` | `profile-change/v1` |
 | `profiles leftovers` / `--remove` | `profile-leftovers/v1` / `profile-leftover-removed/v1` |
 | `info` | `cli-info/v1`: profiles `health-records/v1` and `documents/v1`, capability `login-profiles` |
 
-Exit codes: 0 ok, 1 other errors (a denied keychain read among them), 2 usage (including a GraphQL document with a mutation in
-it), 3 not signed in, a refused password or code, a sign-in Salve no
-longer takes, a keychain that refused or did not answer, or a profile signed
-in to another account while the command ran (reason `sign_in_changed`: check
-which account it holds, then run the command again), 4 not found (a document id Salve does not list), 5 Salve's
-answer could not be read or it failed, the keychain is out of reach, or
-another salve run held the stored sign-in's lock too long (run the command
-again), 6 a destructive command (`auth
-reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without
-`--force`.
+Exit codes:
+
+- 0: ok.
+- 1: other errors, among them the vault's key lost (`vault_key_unusable`; `salve
+  auth reset` is the way out, and `auth key` says so with exit 1 too), or the
+  key not given at a terminal: its dialog was denied there, or the keychain is
+  locked (`key_not_read`: allow the dialog and run the command again).
+- 2: usage, a GraphQL document with a mutation in it among them, and `--profile`
+  given to `auth key` or `auth reset`.
+- 3, sign in again: not signed in, a refused password or code, or a sign-in
+  Salve no longer takes. `error.remedy` has the command.
+- 3, a profile signed in to another account while the command ran
+  (`sign_in_changed`): check which account it holds, then run the command again.
+- 3, allow the keychain's dialog and run the command again (`key_not_read`;
+  nothing is lost): the vault's key not given with nobody to answer, a read
+  without a terminal that waited 60 seconds for its dialog
+  (`SALVE_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none; do not run
+  it again at once, since each run raises another dialog: answer it, or run
+  `salve auth key` at the screen); a keychain that refused; `profiles leftovers`
+  with `--no-dialog` or `--wait`; and `auth key` whenever the key was not given
+  (a denied dialog, `--no-dialog` when one is needed, `--wait` ran out).
+- 4: not found, a document id Salve does not list.
+- 5: Salve's answer could not be read or it failed, the keychain is out of
+  reach (`keychain_unreachable`), or another salve run held the stored sign-in's
+  lock too long (run the command again).
+- 6: a destructive command (`auth reset`, `profiles remove`, `profiles leftovers
+  --remove`) without a terminal to ask on and without `--force`.
+
+A key that was not given has `error.reason` `key_not_read`, whatever the exit
+code: exit 1 at a terminal, exit 3 without one past its wait, and exit 3 from
+`auth key` always (cli-common's `auth key` contract, DESIGN.md §1.4). A lost key
+is another error, `vault_key_unusable`, exit 1 from every command, `auth key`
+included. A script that must tell "allow the keychain's dialog" from "sign in
+again" reads `error.reason`.
+
+`records export --ndjson` that fails before its stream begins prints the error
+line, then its `--json` error document as the last line of stderr, so medrec
+reads why; stdout stays empty. `--ndjson` with `--json` is refused (exit 2),
+with its document on stdout as `--json` asks, since no stream begins.
 
 ## Signing in
 
@@ -187,6 +218,26 @@ work without the key, but then cannot end the sign-in at Salve, and say so.
 A profile's storage name is the name it was added with; a profile added by
 v0.2.0 or later has 16 random hex digits after it. A rename does not change
 it.
+
+## Upgrading to v0.4.0
+
+Nothing to do for sign-ins. Scripts change where they relied on one of these:
+
+- `auth-reset/v1` counts what went as `entries_removed`, with
+  `ended_at_provider: false` and a `remedy`. `sessions_removed`, the same count,
+  is still there and deprecated: it goes at the next minor version.
+- A command that nobody watches no longer waits for ever for the keychain:
+  without a terminal it ends after 60 seconds with exit 3 (`key_not_read`).
+  `SALVE_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none. At a
+  terminal nothing changes.
+- A missing, unknown or malformed `--profile` has a reason in the JSON error:
+  `profile_required`, `profile_unknown`, `profile_invalid`. Exit 2, as before.
+- `records export --ndjson` without `--json` that fails before its stream begins
+  ends stderr with its error document.
+- New: `auth key`.
+
+Going back to v0.3.0 needs nothing: the config and the vault are as v0.3.0 left
+them.
 
 ## Upgrading to v0.3.0
 

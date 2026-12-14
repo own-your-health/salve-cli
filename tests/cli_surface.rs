@@ -232,6 +232,21 @@ fn a_profile_with_no_sign_in_is_exit_3() {
         .success();
 }
 
+/// An export that fails before its stream begins, here for want of
+/// `--profile`, ends stderr with its `--json` error document, for medrec to
+/// read its reason; stdout stays empty.
+#[test]
+fn an_export_that_fails_before_its_header_ends_stderr_with_its_error_document() {
+    let t = T::new();
+    let out = t.cmd().args(["records", "export", "--ndjson"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("error: "), "{stderr}");
+    let v: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap_or_else(|_| panic!("{stderr}"));
+    assert_eq!(v["error"]["reason"], "profile_required", "{v}");
+}
+
 #[test]
 fn destructive_commands_ask_or_need_force() {
     let t = T::new();
